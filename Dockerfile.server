@@ -1,0 +1,19 @@
+FROM node:18-alpine
+
+WORKDIR /app
+
+# Copy server files
+COPY server/package*.json ./server/
+COPY server/tsconfig.json ./server/
+COPY server/ ./server/
+
+# Install dependencies
+WORKDIR /app/server
+RUN npm install
+RUN npm install -g typescript ts-node
+
+# Expose port
+EXPOSE 3001
+
+# Start server
+CMD ["npm", "start"]

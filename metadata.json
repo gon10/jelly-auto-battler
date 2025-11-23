@@ -1,0 +1,5 @@
+{
+  "name": "Jelly Auto Battler",
+  "description": "A simple 3D auto-battler game where a jelly character automatically farms resources and fights monsters. Built with React and Three.js, it features a top-down isometric view and dynamic UI updates for resources and experience.",
+  "requestFramePermissions": []
+}

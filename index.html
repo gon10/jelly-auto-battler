@@ -1,0 +1,156 @@
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Jelly Auto Battler</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <style>
+      body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background-color: #1a1a1a;
+        cursor: default;
+      }
+      #root {
+        width: 100vw;
+        height: 100vh;
+      }
+      #game-canvas {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .target-hp-bar {
+        position: absolute;
+        transform: translate(-50%, -100%); /* Move ABOVE target, Centered horizontally relative to anchor */
+        width: 60px; 
+        height: 6px;
+        background-color: #4a5568;
+        border-radius: 2px;
+        border: 1px solid #000;
+        overflow: hidden;
+        transition: opacity 0.2s ease;
+        pointer-events: none;
+        z-index: 10;
+        display: block; /* Ensure block layout */
+      }
+      .target-hp-bar-inner {
+        height: 100%;
+        background-color: #ef4444;
+        transition: width 0.2s ease;
+        display: block;
+        float: left; /* Ensure it anchors left */
+      }
+       @keyframes fade-in-out {
+        0% {
+            opacity: 0;
+            transform: translate(-50%, -50%) scale(0.8);
+        }
+        15%, 85% {
+            opacity: 1;
+            transform: translate(-50%, -50%) scale(1);
+        }
+        100% {
+            opacity: 0;
+            transform: translate(-50%, -50%) scale(0.8);
+        }
+      }
+
+      .animate-fade-in-out {
+          animation: fade-in-out 3s forwards;
+      }
+
+      @keyframes damage-pop {
+        0% {
+          opacity: 1;
+          transform: translate(-50%, 0) scale(0.9);
+        }
+        20% {
+          transform: translate(-50%, -30px) scale(1.1);
+        }
+        100% {
+          opacity: 0;
+          transform: translate(-50%, -100px) scale(1);
+        }
+      }
+      .damage-number {
+        position: absolute;
+        font-size: 20px;
+        font-weight: bold;
+        text-shadow: 1px 1px 2px black;
+        pointer-events: none;
+        animation: damage-pop 1s forwards ease-out;
+        z-index: 20;
+      }
+      .damage-number-enemy {
+        color: white;
+      }
+      .damage-number-player {
+        color: #ef4444; /* red-500 */
+        font-size: 24px;
+      }
+      .damage-number-heal {
+        color: #4ade80; /* green-400 */
+        font-size: 24px;
+      }
+
+      /* Notification Log Styles */
+      .notification-log {
+          position: absolute;
+          top: 80px;
+          left: 1rem;
+          width: 300px;
+          pointer-events: none;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          z-index: 30;
+      }
+      .notification-item {
+          background-color: rgba(17, 24, 39, 0.7);
+          backdrop-filter: blur(4px);
+          padding: 6px 12px;
+          border-radius: 6px;
+          font-size: 14px;
+          font-weight: 500;
+          text-shadow: 1px 1px 2px black;
+          border: 1px solid rgba(55, 65, 81, 0.7);
+          animation: fade-in-out-log 5s forwards;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+      }
+
+      @keyframes fade-in-out-log {
+          0% { opacity: 0; transform: translateX(-100%); }
+          10% { opacity: 1; transform: translateX(0); }
+          90% { opacity: 1; transform: translateX(0); }
+          100% { opacity: 0; transform: translateX(-100%); }
+      }
+    </style>
+  <link rel="stylesheet" href="/index.css">
+</head>
+  <body>
+    <div id="root"></div>
+    <script async src="https://unpkg.com/es-module-shims@1.10.0/dist/es-module-shims.js"></script>
+    <script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.164.1/build/three.module.js",
+    "react/": "https://aistudiocdn.com/react@^19.2.0/",
+    "react": "https://aistudiocdn.com/react@^19.2.0",
+    "react-dom/": "https://aistudiocdn.com/react-dom@^19.2.0/"
+  }
+}
+</script>
+    <script type="module" src="/index.tsx"></script>
+  </body>
+</html>

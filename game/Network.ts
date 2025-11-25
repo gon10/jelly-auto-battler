@@ -1,5 +1,15 @@
 import { io, Socket } from 'socket.io-client';
 
+// Determine server URL based on environment
+const getServerUrl = (): string => {
+    // In production, connect via the same host (nginx will proxy /socket.io/)
+    if (import.meta.env.PROD) {
+        return window.location.origin;
+    }
+    // In development, connect directly to local server
+    return 'http://localhost:3001';
+};
+
 export class Network {
     private static instance: Network;
     public socket: Socket;
@@ -12,7 +22,7 @@ export class Network {
     private pingInterval: ReturnType<typeof setInterval> | null = null;
 
     private constructor() {
-        this.socket = io('http://localhost:3002'); // Changed to match new backend port
+        this.socket = io(getServerUrl());
         this.setupListeners();
     }
 

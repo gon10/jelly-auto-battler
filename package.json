@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:all": "concurrently \"npm run dev\" \"npm start --prefix server\"",
+    "dev:all": "concurrently \"npm run dev\" \"npm run dev --prefix server\"",
     "build": "vite build",
     "preview": "vite preview"
   },

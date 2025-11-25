@@ -37,6 +37,8 @@ io.on('connection', (socket: Socket) => {
         roomManager.playerReady(socket, data.team);
     });
 
+    // player_update and player_action events are handled directly by Room.addPlayer()
+
     socket.on('disconnect', () => {
         console.log('Client disconnected:', socket.id);
         roomManager.leaveRoom(socket);

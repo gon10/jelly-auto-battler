@@ -24,6 +24,198 @@ interface Projectile {
     type: ElementalType;
 }
 
+// ============================================================================
+// INTERPOLATION BUFFER - AAA-quality network smoothing
+// ============================================================================
+
+interface PositionSnapshot {
+    x: number;
+    z: number;
+    velocityX: number;
+    velocityZ: number;
+    timestamp: number;
+    state?: string;
+    targetId?: string;
+    targetX?: number;
+    targetZ?: number;
+}
+
+interface EntityInterpolationState {
+    buffer: PositionSnapshot[];
+    renderX: number;
+    renderZ: number;
+    // Dead reckoning correction
+    correctionStartX?: number;
+    correctionStartZ?: number;
+    correctionTargetX?: number;
+    correctionTargetZ?: number;
+    correctionDuration?: number;
+    correctionElapsed?: number;
+    // Attack prediction
+    isWindingUp?: boolean;
+    windupStartTime?: number;
+    predictedTargetId?: string;
+    // Stale detection
+    lastUpdateTime: number;
+    isStale: boolean;
+}
+
+const INTERPOLATION_BUFFER_SIZE = 5;
+const RENDER_DELAY_MS = 100; // 100ms render delay for smooth interpolation
+const STALE_THRESHOLD_MS = 500; // Entity considered stale after 500ms without updates
+const MAX_EXTRAPOLATION_MS = 150; // Don't extrapolate more than 150ms into future
+
+// Dead reckoning correction thresholds
+const CORRECTION_INSTANT_THRESHOLD = 0.5; // < 0.5 units: instant correction
+const CORRECTION_FAST_THRESHOLD = 2.0; // 0.5-2 units: 150ms blend
+const CORRECTION_SLOW_THRESHOLD = 5.0; // 2-5 units: 300ms blend
+// > 5 units: teleport with fade effect
+
+class InterpolationBuffer {
+    private states: Map<string, EntityInterpolationState> = new Map();
+    
+    push(entityId: string, snapshot: PositionSnapshot) {
+        let state = this.states.get(entityId);
+        
+        if (!state) {
+            // First time seeing this entity - snap to position immediately
+            state = {
+                buffer: [],
+                renderX: snapshot.x,
+                renderZ: snapshot.z,
+                lastUpdateTime: snapshot.timestamp,
+                isStale: false
+            };
+            this.states.set(entityId, state);
+        }
+        
+        // Guard against time going backwards (clock sync issues)
+        if (state.buffer.length > 0) {
+            const lastSnapshot = state.buffer[state.buffer.length - 1];
+            if (snapshot.timestamp < lastSnapshot.timestamp) {
+                return; // Ignore out-of-order packet
+            }
+        }
+        
+        // Add to buffer
+        state.buffer.push(snapshot);
+        state.lastUpdateTime = snapshot.timestamp;
+        state.isStale = false;
+        
+        // Keep buffer size limited
+        while (state.buffer.length > INTERPOLATION_BUFFER_SIZE) {
+            state.buffer.shift();
+        }
+        
+        // Calculate dead reckoning correction if needed
+        this.calculateCorrection(entityId, snapshot);
+    }
+    
+    private calculateCorrection(entityId: string, newSnapshot: PositionSnapshot) {
+        const state = this.states.get(entityId);
+        if (!state) return;
+        
+        // Calculate distance between predicted position and server position
+        const dx = newSnapshot.x - state.renderX;
+        const dz = newSnapshot.z - state.renderZ;
+        const distance = Math.sqrt(dx * dx + dz * dz);
+        
+        // Check for entity respawn (same ID but huge position change)
+        if (distance > 50) {
+            // Treat as respawn - snap immediately
+            state.renderX = newSnapshot.x;
+            state.renderZ = newSnapshot.z;
+            state.correctionDuration = undefined;
+            return;
+        }
+        
+        if (distance < CORRECTION_INSTANT_THRESHOLD) {
+            // Micro-correction: apply instantly
+            state.renderX = newSnapshot.x;
+            state.renderZ = newSnapshot.z;
+            state.correctionDuration = undefined;
+        } else if (distance < CORRECTION_FAST_THRESHOLD) {
+            // Small correction: blend over 150ms
+            this.startCorrection(state, newSnapshot, 150);
+        } else if (distance < CORRECTION_SLOW_THRESHOLD) {
+            // Medium correction: blend over 300ms with ease-out
+            this.startCorrection(state, newSnapshot, 300);
+        } else {
+            // Large correction: will be handled as teleport in getPosition
+            this.startCorrection(state, newSnapshot, 400);
+            state.isStale = true; // Mark as potentially desync'd
+        }
+    }
+    
+    private startCorrection(state: EntityInterpolationState, target: PositionSnapshot, durationMs: number) {
+        state.correctionStartX = state.renderX;
+        state.correctionStartZ = state.renderZ;
+        state.correctionTargetX = target.x;
+        state.correctionTargetZ = target.z;
+        state.correctionDuration = durationMs;
+        state.correctionElapsed = 0;
+    }
+    
+    getInterpolatedPosition(entityId: string, currentTime: number, deltaTime: number): { x: number, z: number, isStale: boolean, velocityX: number, velocityZ: number } | null {
+        const state = this.states.get(entityId);
+        if (!state || state.buffer.length === 0) return null;
+        
+        // Check for stale data
+        const timeSinceUpdate = currentTime - state.lastUpdateTime;
+        if (timeSinceUpdate > STALE_THRESHOLD_MS) {
+            state.isStale = true;
+        }
+        
+        // Get latest snapshot for position and velocity
+        const latestSnapshot = state.buffer[state.buffer.length - 1];
+        
+        // SNAPPY: Always return the latest server position directly
+        // No blending/correction - snap to server position like local chars
+        state.renderX = latestSnapshot.x;
+        state.renderZ = latestSnapshot.z;
+        
+        // Clear any pending corrections since we're snapping
+        state.correctionDuration = undefined;
+        
+        return {
+            x: state.renderX,
+            z: state.renderZ,
+            isStale: state.isStale,
+            velocityX: latestSnapshot.velocityX,
+            velocityZ: latestSnapshot.velocityZ
+        };
+    }
+    
+    getState(entityId: string): EntityInterpolationState | undefined {
+        return this.states.get(entityId);
+    }
+    
+    remove(entityId: string) {
+        this.states.delete(entityId);
+    }
+    
+    // Called when entity dies during correction blend
+    cancelCorrection(entityId: string) {
+        const state = this.states.get(entityId);
+        if (state) {
+            state.correctionDuration = undefined;
+        }
+    }
+    
+    setAttackPrediction(entityId: string, targetId: string, isWindingUp: boolean) {
+        const state = this.states.get(entityId);
+        if (state) {
+            state.isWindingUp = isWindingUp;
+            state.windupStartTime = isWindingUp ? Date.now() : undefined;
+            state.predictedTargetId = targetId;
+        }
+    }
+    
+    clear() {
+        this.states.clear();
+    }
+}
+
 // Zone Definitions
 interface ZoneConfig {
     tier: MonsterTier;
@@ -69,6 +261,7 @@ export class Game {
     private pointer: THREE.Vector2;
     private remoteJellies: Map<string, THREE.Group> = new Map();
     private remotePlayers: Map<string, any> = new Map();
+    private localPlayerSlotIndex: number = 0;
     private worldEntityTargets: Map<string, Target> = new Map();
     private jellyNetworkMap: Map<string, Jelly> = new Map();
 
@@ -97,6 +290,13 @@ export class Game {
     private isTouchDragging: boolean = false;
     private isLongPress: boolean = false;
 
+    // Network interpolation buffer for AAA-quality smoothing
+    private interpolationBuffer: InterpolationBuffer = new InterpolationBuffer();
+    private lastKnownEntityCount: number = 0;
+    
+    // Attack prediction visuals
+    private attackWarningIndicators: Map<string, THREE.Mesh> = new Map();
+
     // Map Configuration
     private zones: ZoneConfig[] = [];
 
@@ -108,7 +308,30 @@ export class Game {
     private frameCount = 0;
     private readonly UI_UPDATE_INTERVAL = 4; // Update UI every 4 frames instead of 1
 
+    // Network throttling for smooth but efficient updates
+    private networkUpdateAccumulator = 0;
+    private readonly NETWORK_UPDATE_RATE = 1 / 20; // 20 Hz (50ms) - good balance of smoothness and bandwidth
+
     private particleGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+
+    // Performance debugging
+    private perfDebugEnabled = true;
+    private perfStats = {
+        fps: 0,
+        frameTime: 0,
+        renderTime: 0,
+        updateTime: 0,
+        networkTime: 0,
+        effectsTime: 0,
+        interpolationTime: 0,
+        jellyUpdateTime: 0,
+        entityCount: 0,
+        effectCount: 0,
+        remoteJellyCount: 0
+    };
+    private perfFrameTimes: number[] = [];
+    private perfLastLogTime = 0;
+    private perfOverlay: HTMLDivElement | null = null;
 
     constructor(private canvas: HTMLCanvasElement, callbacks: UpdateCallbacks, private selectedCharacters: CharacterConfig[], private isMultiplayer: boolean = false) {
         this.callbacks = callbacks;
@@ -231,7 +454,11 @@ export class Game {
         this.hoverIndicator.userData.keepGeometry = true;
         this.scene.add(this.hoverIndicator);
 
-        this.createJellies();
+        // Only create jellies immediately for single-player
+        // For multiplayer, we create them after receiving game_start with slot index
+        if (!this.isMultiplayer) {
+            this.createJellies();
+        }
 
         for (let i = 0; i < 3; i++) {
             const indicator = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.6, 32), new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.8, side: THREE.DoubleSide }));
@@ -261,11 +488,75 @@ export class Game {
         window.addEventListener('keydown', this.onKeyDown);
 
         this.initMinimap();
+        this.initPerfOverlay();
         this.animate();
     }
 
     private startGame() {
         console.log("Game Started");
+    }
+
+    private initPerfOverlay() {
+        if (!this.perfDebugEnabled) return;
+        
+        this.perfOverlay = document.createElement('div');
+        this.perfOverlay.style.cssText = `
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.8);
+            color: #0f0;
+            font-family: monospace;
+            font-size: 11px;
+            padding: 8px;
+            border-radius: 4px;
+            z-index: 10000;
+            pointer-events: none;
+            min-width: 180px;
+        `;
+        document.body.appendChild(this.perfOverlay);
+    }
+    
+    private updatePerfOverlay() {
+        if (!this.perfOverlay || !this.perfDebugEnabled) return;
+        
+        const fps = this.perfStats.fps.toFixed(0);
+        const fpsColor = this.perfStats.fps >= 55 ? '#0f0' : this.perfStats.fps >= 30 ? '#ff0' : '#f00';
+        
+        // Get network latency
+        const latency = this.isMultiplayer ? Network.getInstance().getLatency() : 0;
+        const latencyColor = latency < 50 ? '#0f0' : latency < 100 ? '#ff0' : '#f00';
+        
+        this.perfOverlay.innerHTML = `
+            <div style="color: ${fpsColor}; font-size: 14px; font-weight: bold;">FPS: ${fps}</div>
+            <div>Frame: ${this.perfStats.frameTime.toFixed(1)}ms</div>
+            ${this.isMultiplayer ? `<div style="color: ${latencyColor}">Ping: ${latency}ms</div>` : ''}
+            <hr style="border-color: #333; margin: 4px 0;">
+            <div>Render: ${this.perfStats.renderTime.toFixed(1)}ms</div>
+            <div>Jellies: ${this.perfStats.jellyUpdateTime.toFixed(1)}ms</div>
+            <div>Effects: ${this.perfStats.effectsTime.toFixed(1)}ms</div>
+            <div>Interp: ${this.perfStats.interpolationTime.toFixed(1)}ms</div>
+            <div>Network: ${this.perfStats.networkTime.toFixed(1)}ms</div>
+            <hr style="border-color: #333; margin: 4px 0;">
+            <div>Entities: ${this.perfStats.entityCount}</div>
+            <div>Effects: ${this.perfStats.effectCount}</div>
+            <div>Remote Jellies: ${this.perfStats.remoteJellyCount}</div>
+            <div>Hitboxes: ${this.hitboxMeshes.length}</div>
+            <hr style="border-color: #333; margin: 4px 0;">
+            <div style="font-size: 9px; color: #888;">Press P to toggle</div>
+        `;
+    }
+    
+    private togglePerfOverlay() {
+        this.perfDebugEnabled = !this.perfDebugEnabled;
+        
+        if (this.perfDebugEnabled && !this.perfOverlay) {
+            this.initPerfOverlay();
+        }
+        
+        if (this.perfOverlay) {
+            this.perfOverlay.style.display = this.perfDebugEnabled ? 'block' : 'none';
+        }
     }
 
     private initMinimap() {
@@ -383,19 +674,32 @@ export class Game {
                 console.log("My socket ID:", net.socket.id);
 
                 if (data.players) {
-                    data.players.forEach((p: any) => this.remotePlayers.set(p.id, p));
+                    data.players.forEach((p: any) => {
+                        this.remotePlayers.set(p.id, p);
+                        // Capture local player's slot index for spawn positioning
+                        if (p.id === net.socket.id) {
+                            this.localPlayerSlotIndex = p.slotIndex || 0;
+                            console.log("Local player slot index:", this.localPlayerSlotIndex);
+                        }
+                    });
                 }
 
+                // Now create jellies with correct spawn position based on slot index
+                this.createJellies();
                 this.startGame();
             },
             onPlayerUpdate: (data: any) => {
                 this.handleRemotePlayerUpdate(data);
             },
+            onPvPDamage: (data: any) => {
+                this.handlePvPDamage(data);
+            },
             onWorldSnapshot: (data: any) => this.handleWorldSnapshot(data),
             onEntityUpdate: (data: any) => this.handleEntityUpdate(data),
             onEntityRemoved: (data: any) => this.handleEntityRemoved(data),
             onMonsterAttack: (data: any) => this.handleMonsterAttack(data),
-            onCombatEvent: (data: any) => {
+            onMonsterTargeting: (data: any) => this.handleMonsterTargeting(data),
+            onCombatAnimation: (data: any) => {
                 this.handleCombatEvent(data);
             },
             onGameOver: (data: any) => {
@@ -406,10 +710,71 @@ export class Game {
         });
     }
 
+    private handleMonsterTargeting(data: any) {
+        // data: { monsterId, targetId, targetOwnerId, monsterX, monsterZ, targetX, targetZ }
+        if (!data?.monsterId || !data?.targetId) return;
+        
+        const myId = Network.getInstance().socket.id;
+        
+        // Update interpolation buffer with targeting info
+        this.interpolationBuffer.setAttackPrediction(data.monsterId, data.targetId, true);
+        
+        // If targeting one of our jellies, show visual warning
+        if (data.targetOwnerId === myId) {
+            this.showAttackWarning(data.monsterId, data.targetId);
+        }
+    }
+
+    private showAttackWarning(monsterId: string, targetJellyId: string) {
+        // Find the monster mesh
+        const target = this.worldEntityTargets.get(monsterId);
+        if (!target) return;
+        
+        // Create or update warning indicator
+        let indicator = this.attackWarningIndicators.get(monsterId);
+        if (!indicator) {
+            const geo = new THREE.RingGeometry(0.8, 1.0, 16);
+            const mat = new THREE.MeshBasicMaterial({ 
+                color: 0xff0000, 
+                transparent: true, 
+                opacity: 0.6,
+                side: THREE.DoubleSide 
+            });
+            indicator = new THREE.Mesh(geo, mat);
+            indicator.rotation.x = -Math.PI / 2;
+            this.scene.add(indicator);
+            this.attackWarningIndicators.set(monsterId, indicator);
+        }
+        
+        indicator.visible = true;
+        indicator.position.copy(target.mesh.position);
+        indicator.position.y = 0.15;
+        
+        // Pulse animation effect
+        const startTime = this.clock.getElapsedTime();
+        this.effects.push({
+            mesh: indicator,
+            startTime,
+            duration: 1.5,
+            removeOnComplete: false,
+            update: (dt, elapsed) => {
+                const pulse = 1 + Math.sin(elapsed * 10) * 0.2;
+                indicator!.scale.setScalar(pulse);
+                (indicator!.material as THREE.MeshBasicMaterial).opacity = 0.6 * (1 - elapsed / 1.5);
+            }
+        });
+        
+        // Auto-hide after duration
+        setTimeout(() => {
+            if (indicator) indicator.visible = false;
+        }, 1500);
+    }
+
     private handleRemotePlayerUpdate(data: any) {
         if (data.id === Network.getInstance().socket.id) return; // Ignore self
 
         let remoteJelly = this.remoteJellies.get(data.id);
+        let target: Target | undefined;
 
         if (!remoteJelly) {
             const parts = data.id.split('_jelly_');
@@ -423,23 +788,30 @@ export class Game {
                     const mesh = Jelly.createMesh(config);
                     mesh.userData.isRemote = true;
                     mesh.userData.id = data.id;
+                    // Store target position for interpolation
+                    mesh.userData.targetX = data.x;
+                    mesh.userData.targetZ = data.z;
+                    mesh.userData.targetRotY = data.rotationY || 0;
                     this.scene.add(mesh);
                     this.remoteJellies.set(data.id, mesh);
                     remoteJelly = mesh;
 
-                    const target: Target = {
+                    target = {
                         id: data.id,
                         mesh: mesh,
-                        type: TargetType.Monster, // Treat as enemy
+                        type: TargetType.Monster, // Treat as enemy for targeting
                         subType: MonsterTier.Tier1_Goblin,
-                        hp: 100,
-                        maxHp: 100,
+                        hp: data.maxHp || 100,
+                        maxHp: data.maxHp || 100,
                         isDying: false,
                         hitColor: 0xff0000,
                         hitSound: 'flesh_hit',
-                        xpValue: 100,
-                        debuffs: []
+                        xpValue: 50,
+                        debuffs: [],
+                        elementalType: config.type // Add elemental type for PvP type effectiveness
                     } as any;
+
+                    mesh.userData.targetRef = target;
 
                     const hitbox = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ visible: false }));
                     hitbox.userData.target = target;
@@ -448,29 +820,92 @@ export class Game {
                     this.targets.push(target);
                 }
             }
+        } else {
+            target = remoteJelly.userData.targetRef;
         }
 
         if (remoteJelly) {
-            const targetPos = new THREE.Vector3(data.x, 0, data.z);
-            remoteJelly.position.lerp(targetPos, 0.3);
+            // Track last update time for staleness detection
+            remoteJelly.userData.lastUpdateTime = Date.now();
+            
+            // Store target position for smooth interpolation in animate loop
+            remoteJelly.userData.targetX = data.x;
+            remoteJelly.userData.targetZ = data.z;
+            remoteJelly.userData.targetRotY = data.rotationY || 0;
+            
+            // Update HP and death state
+            if (target) {
+                if (data.hp !== undefined) {
+                    target.hp = data.hp;
+                    target.maxHp = data.maxHp || target.maxHp;
+                }
+                
+                // Handle death state sync
+                if (data.isDead && !target.isDying) {
+                    target.isDying = true;
+                    target.hp = 0;
+                    // Visual death effect - flatten and grey out
+                    const body = remoteJelly.children[0] as THREE.Mesh;
+                    if (body && body.material) {
+                        (body.material as THREE.MeshStandardMaterial).color.setHex(0x333333);
+                    }
+                    body?.scale.set(1, 0.2, 1);
+                } else if (!data.isDead && target.isDying) {
+                    // Revive
+                    target.isDying = false;
+                    const body = remoteJelly.children[0] as THREE.Mesh;
+                    body?.scale.set(1, 1, 1);
+                    // Note: color won't restore without knowing original, but HP sync handles it
+                }
+            }
         }
     }
 
     private handleWorldSnapshot(data: any) {
         if (!data?.entities) return;
+        
+        const timestamp = data.timestamp || Date.now();
+        const isFullSnapshot = data.fullSnapshot === true;
         const seenIds = new Set<string>();
+        
+        // Process received entities
         data.entities.forEach((entity: any) => {
-            this.applyWorldEntity(entity, data.timestamp);
+            // Push to interpolation buffer for smooth movement
+            if (entity.kind === 'monster') {
+                this.interpolationBuffer.push(entity.id, {
+                    x: entity.x,
+                    z: entity.z,
+                    velocityX: entity.velocityX || 0,
+                    velocityZ: entity.velocityZ || 0,
+                    timestamp: timestamp,
+                    state: entity.state,
+                    targetId: entity.targetId,
+                    targetX: entity.targetX,
+                    targetZ: entity.targetZ
+                });
+            }
+            
+            this.applyWorldEntity(entity, timestamp);
             if (entity.id) seenIds.add(entity.id);
         });
 
-        this.worldEntityTargets.forEach((target, entityId) => {
-            if (!seenIds.has(entityId)) {
-                target.mesh.visible = false;
-            } else {
-                target.mesh.visible = true;
+        // Only hide entities on full snapshots (delta updates don't include all entities)
+        if (isFullSnapshot) {
+            this.worldEntityTargets.forEach((target, entityId) => {
+                if (!seenIds.has(entityId)) {
+                    target.mesh.visible = false;
+                    // Clean up interpolation buffer for removed entities
+                    this.interpolationBuffer.remove(entityId);
+                } else {
+                    target.mesh.visible = true;
+                }
+            });
+            
+            // Track entity count for detecting removals
+            if (data.totalEntityCount !== undefined) {
+                this.lastKnownEntityCount = data.totalEntityCount;
             }
-        });
+        }
     }
 
     private handleEntityUpdate(entity: any) {
@@ -483,6 +918,20 @@ export class Game {
 
         const target = this.worldEntityTargets.get(data.id);
         const myId = Network.getInstance().socket.id;
+        
+        // Cancel any ongoing interpolation/correction for this entity
+        this.interpolationBuffer.cancelCorrection(data.id);
+        this.interpolationBuffer.remove(data.id);
+        
+        // Remove attack warning indicator if exists
+        const warningIndicator = this.attackWarningIndicators.get(data.id);
+        if (warningIndicator) {
+            this.scene.remove(warningIndicator);
+            warningIndicator.geometry.dispose();
+            (warningIndicator.material as THREE.Material).dispose();
+            this.attackWarningIndicators.delete(data.id);
+        }
+        
         if (data.awardedTo === myId) {
             if (data.resourceReward) {
                 this.callbacks.onResourceGained(data.resourceReward.type, data.resourceReward.amount);
@@ -509,7 +958,38 @@ export class Game {
         if (!data?.jellyId) return;
         const jelly = this.jellyNetworkMap.get(data.jellyId);
         if (!jelly) return;
+        
+        // Apply damage to our jelly
         jelly.takeDamage(data.damage || 0);
+        
+        // Play attack animation on the monster that attacked us
+        if (data.monsterId) {
+            const monster = this.worldEntityTargets.get(data.monsterId);
+            if (monster && monster.subType) {
+                // Play monster attack effect with target position (our jelly's position)
+                this.playMonsterAttackEffect(monster.mesh as THREE.Group, monster.subType as MonsterTier, jelly.mesh.position);
+            }
+        }
+        
+        // Show damage number on our jelly
+        const screenPos = this.worldToScreen(jelly.mesh.position, 1);
+        this.callbacks.onDamageDealt(data.damage || 0, screenPos, 'player', false);
+    }
+
+    private handlePvPDamage(data: any) {
+        // data: { targetJellyId: string, damage: number, attackerId: string }
+        if (!data?.targetJellyId || !data?.damage) return;
+        
+        // Check if the target is one of our jellies
+        const jelly = this.jellyNetworkMap.get(data.targetJellyId);
+        if (!jelly) return;
+        
+        console.log(`PvP Damage received: ${data.damage} to ${data.targetJellyId}`);
+        jelly.takeDamage(data.damage);
+        
+        // Show damage number
+        const screenPos = this.worldToScreen(jelly.mesh.position, 1.5);
+        this.callbacks.onDamageDealt(data.damage, screenPos, 'player', false);
     }
 
     private applyWorldEntity(entity: any, timestamp?: number) {
@@ -526,17 +1006,31 @@ export class Game {
 
             if (!target) return;
             target.mesh.userData.entityId = entity.id;
+            target.mesh.userData.entityKind = entity.kind;
             this.worldEntityTargets.set(entity.id, target);
         }
 
+        // For monsters, store velocity and target data for client-side prediction
         if (entity.kind === 'monster') {
-            if (!target.mesh.userData.targetPos) {
-                target.mesh.userData.targetPos = position.clone();
+            target.mesh.userData.velocityX = entity.velocityX || 0;
+            target.mesh.userData.velocityZ = entity.velocityZ || 0;
+            target.mesh.userData.targetId = entity.targetId;
+            target.mesh.userData.targetX = entity.targetX;
+            target.mesh.userData.targetZ = entity.targetZ;
+            target.mesh.userData.serverState = entity.state;
+            
+            // Don't directly set position - let interpolation buffer handle it
+            // Just store the server position for reference
+            target.mesh.userData.serverX = entity.x;
+            target.mesh.userData.serverZ = entity.z;
+            
+            // For first spawn, initialize visual position
+            if (!target.mesh.userData.initialized) {
                 target.mesh.position.copy(position);
-            } else {
-                target.mesh.userData.targetPos.set(entity.x, 0, entity.z);
+                target.mesh.userData.initialized = true;
             }
         } else {
+            // Resources don't need interpolation - just set position
             target.mesh.position.copy(position);
         }
 
@@ -627,14 +1121,432 @@ export class Game {
     }
 
     private handleCombatEvent(data: any) {
-        console.log("Combat Event:", data);
-        if (data.type === 'damage' && data.targetId) {
-            const target = this.targets.find(t => t.id === data.targetId);
-            if (target) {
-                this.spawnHitParticles(target.mesh.position, 0xff0000);
-                // Show damage number?
+        if (!data) return;
+        
+        // Ignore events from our own jellies (we already play them locally)
+        const myId = Network.getInstance().socket.id;
+        if (data.jellyId && data.jellyId.startsWith(myId)) return;
+        
+        // Find the remote jelly mesh
+        const remoteMesh = this.remoteJellies.get(data.jellyId);
+        if (!remoteMesh) return;
+        
+        if (data.type === 'attack') {
+            // Play attack animation on remote jelly
+            this.playRemoteAttackAnimation(remoteMesh, data);
+        } else if (data.type === 'ability') {
+            // Play ability visual effect
+            this.playRemoteAbilityAnimation(remoteMesh, data);
+        }
+    }
+
+    /**
+     * Shared attack animation helper - plays weapon swing and body lurch animation
+     * Used by local jellies, remote jellies, and can be adapted for monsters
+     */
+    private playAttackAnimationOnMesh(mesh: THREE.Group, targetPosition?: THREE.Vector3, hasWeapon: boolean = true) {
+        const body = mesh.children[0] as THREE.Mesh;
+        if (!body) return;
+
+        // Face target instantly if provided
+        // Eyes are on +Z face, so add PI to atan2 result
+        if (targetPosition) {
+            const dx = targetPosition.x - mesh.position.x;
+            const dz = targetPosition.z - mesh.position.z;
+            mesh.rotation.y = Math.atan2(dx, dz) + Math.PI;
+        }
+
+        // Find toolPivot and sword if this is a jelly with weapons
+        let toolPivot: THREE.Group | null = null;
+        let sword: THREE.Group | null = null;
+        
+        if (hasWeapon) {
+            // toolPivot is a Group child of body
+            toolPivot = body.children.find(c => c.type === 'Group') as THREE.Group | null;
+            if (toolPivot && toolPivot.children.length > 0) {
+                sword = toolPivot.children[0] as THREE.Group; // sword is first child
             }
         }
+
+        // Show sword during attack
+        if (sword) {
+            sword.visible = true;
+        }
+
+        const startTime = this.clock.getElapsedTime();
+        const duration = 0.4;
+        const originalBodyRotY = body.rotation.y;
+
+        this.effects.push({
+            mesh: body as THREE.Object3D,
+            startTime,
+            duration,
+            removeOnComplete: false,
+            update: (dt, elapsed) => {
+                const progress = Math.min(elapsed / duration, 1);
+                const swingAngle = Math.sin(progress * Math.PI);
+
+                // Weapon swing animation
+                if (toolPivot) {
+                    toolPivot.rotation.x = -swingAngle * 2;
+                }
+
+                // Body lurch forward
+                body.position.z = swingAngle * 0.3;
+                body.rotation.y = originalBodyRotY + swingAngle * 0.2;
+
+                // Reset when done
+                if (progress >= 1) {
+                    if (toolPivot) toolPivot.rotation.x = 0;
+                    body.position.z = 0;
+                    body.rotation.y = originalBodyRotY;
+                    if (sword) sword.visible = false;
+                }
+            }
+        });
+
+        // Play sword swing sound
+        this.audioManager.play('sword_swing');
+    }
+
+    /**
+     * Monster-specific attack effects based on monster tier
+     * Each monster type has unique visuals and sounds
+     */
+    private playMonsterAttackEffect(mesh: THREE.Group, tier: MonsterTier, targetPosition?: THREE.Vector3) {
+        const body = mesh.children[0] as THREE.Mesh;
+        if (!body) return;
+
+        // Face target instantly
+        // Eyes are on +Z face, so add PI to atan2 result
+        if (targetPosition) {
+            const dx = targetPosition.x - mesh.position.x;
+            const dz = targetPosition.z - mesh.position.z;
+            mesh.rotation.y = Math.atan2(dx, dz) + Math.PI;
+        }
+
+        const startTime = this.clock.getElapsedTime();
+        const attackPos = mesh.position.clone().add(new THREE.Vector3(0, 0.5, 0));
+        
+        // Forward direction for particle spawning
+        const forward = new THREE.Vector3(0, 0, 1).applyAxisAngle(new THREE.Vector3(0, 1, 0), mesh.rotation.y);
+        const hitPos = attackPos.clone().add(forward.multiplyScalar(1.5));
+
+        // Get attack config based on tier
+        let duration = 0.4;
+        let lungeAmount = 0.3;
+        let particleColor = 0xff0000;
+        let soundName: 'flesh_hit' | 'sword_swing' | 'clink' | 'wolf_growl' | 'bear_roar' | 'golem_slam' | 'dragon_roar' | 'magic_cast' | 'resource_depleted' = 'flesh_hit';
+
+        switch (tier) {
+            case MonsterTier.Tier1_Spider:
+                // Quick lunge + green web particles
+                duration = 0.3;
+                lungeAmount = 0.4;
+                particleColor = 0x4caf50; // Green
+                soundName = 'flesh_hit';
+                break;
+
+            case MonsterTier.Tier1_Goblin:
+                // Body lunge + slash particles
+                duration = 0.35;
+                lungeAmount = 0.35;
+                particleColor = 0xff5722; // Orange slash
+                soundName = 'sword_swing';
+                break;
+
+            case MonsterTier.Tier2_Skeleton:
+                // Rattle lunge + bone particles
+                duration = 0.4;
+                lungeAmount = 0.3;
+                particleColor = 0xe0e0e0; // Bone white
+                soundName = 'clink';
+                break;
+
+            case MonsterTier.Tier2_Wolf:
+                // Jaw snap + white bite particles
+                duration = 0.25;
+                lungeAmount = 0.5;
+                particleColor = 0xffffff; // White fangs
+                soundName = 'wolf_growl';
+                break;
+
+            case MonsterTier.Tier3_Bear:
+                // Heavy slam + brown dust
+                duration = 0.5;
+                lungeAmount = 0.4;
+                particleColor = 0x5d4037; // Brown dust
+                soundName = 'bear_roar';
+                break;
+
+            case MonsterTier.Tier3_Orc:
+                // Overhead slam + ground crack
+                duration = 0.45;
+                lungeAmount = 0.35;
+                particleColor = 0x2e7d32; // Green orc
+                soundName = 'resource_depleted';
+                break;
+
+            case MonsterTier.Tier4_Archer:
+                // Bow draw (projectile handles itself)
+                duration = 0.3;
+                lungeAmount = 0.1;
+                particleColor = 0x8d6e63; // Brown bow
+                soundName = 'sword_swing';
+                break;
+
+            case MonsterTier.Tier4_Mage:
+                // Magic windup glow
+                duration = 0.4;
+                lungeAmount = 0.1;
+                particleColor = 0x9c27b0; // Purple magic
+                soundName = 'magic_cast';
+                break;
+
+            case MonsterTier.Boss_Golem:
+                // Ground pound + screen shake + debris
+                duration = 0.6;
+                lungeAmount = 0.5;
+                particleColor = 0x546e7a; // Stone grey
+                soundName = 'golem_slam';
+                // Extra screen shake
+                this.addScreenShake(0.3, 0.15);
+                break;
+
+            case MonsterTier.Boss_Dragon:
+                // Fire breath particles + roar
+                duration = 0.7;
+                lungeAmount = 0.6;
+                particleColor = 0xff5722; // Fire orange
+                soundName = 'dragon_roar';
+                // Spawn extra fire particles
+                for (let i = 0; i < 5; i++) {
+                    setTimeout(() => {
+                        const firePos = hitPos.clone().add(new THREE.Vector3(
+                            (Math.random() - 0.5) * 2,
+                            Math.random() * 1.5,
+                            (Math.random() - 0.5) * 2
+                        ));
+                        this.spawnHitParticles(firePos, 0xff4500);
+                    }, i * 50);
+                }
+                break;
+
+            default:
+                // Generic attack
+                soundName = 'flesh_hit';
+        }
+
+        // Play sound
+        this.audioManager.play(soundName);
+
+        // Body lunge animation
+        const originalZ = body.position.z;
+        this.effects.push({
+            mesh: body as THREE.Object3D,
+            startTime,
+            duration,
+            removeOnComplete: false,
+            update: (dt, elapsed) => {
+                const progress = Math.min(elapsed / duration, 1);
+                const lunge = Math.sin(progress * Math.PI) * lungeAmount;
+                body.position.z = originalZ + lunge;
+
+                // Reset when done
+                if (progress >= 1) {
+                    body.position.z = originalZ;
+                }
+            }
+        });
+
+        // Spawn hit particles
+        this.spawnHitParticles(hitPos, particleColor);
+    }
+
+    /**
+     * Helper to add screen shake effect
+     */
+    private addScreenShake(duration: number, intensity: number) {
+        const originalPos = this.scene.position.clone();
+        const startTime = this.clock.getElapsedTime();
+        
+        this.effects.push({
+            mesh: new THREE.Object3D(), // Dummy mesh
+            startTime,
+            duration,
+            removeOnComplete: false,
+            update: (dt, elapsed) => {
+                const progress = elapsed / duration;
+                const shake = intensity * (1 - progress);
+                this.scene.position.x = originalPos.x + (Math.random() - 0.5) * shake;
+                this.scene.position.z = originalPos.z + (Math.random() - 0.5) * shake;
+                
+                if (progress >= 1) {
+                    this.scene.position.copy(originalPos);
+                }
+            }
+        });
+    }
+    
+    private playRemoteAttackAnimation(mesh: THREE.Group, data: any) {
+        // Use shared attack animation helper with full weapon swing
+        // Calculate target position from attack data for facing direction
+        const targetPos = new THREE.Vector3(data.x, 0, data.z);
+        const forward = new THREE.Vector3(0, 0, 1).applyAxisAngle(new THREE.Vector3(0, 1, 0), data.rotationY || 0);
+        targetPos.add(forward.multiplyScalar(2));
+        
+        // Play full attack animation with sword swing (remote jellies have weapons)
+        this.playAttackAnimationOnMesh(mesh, targetPos, true);
+        
+        // Spawn hit particles at attack location
+        const attackPos = new THREE.Vector3(data.x, 0.5, data.z);
+        attackPos.add(forward.clone().multiplyScalar(1.5));
+        this.spawnHitParticles(attackPos, 0xffaa00);
+    }
+    
+    private playRemoteAbilityAnimation(mesh: THREE.Group, data: any) {
+        const position = new THREE.Vector3(data.x, 0, data.z);
+        const targetPos = data.targetX !== undefined ? new THREE.Vector3(data.targetX, 0, data.targetZ) : position;
+        const level = data.level || 1;
+        
+        // Play the appropriate ability effect based on type
+        switch (data.abilityType) {
+            case 'meteor':
+                this.castMeteor(targetPos, level);
+                break;
+            case 'tsunami':
+                this.castTsunami(position, level);
+                break;
+            case 'razorleaf':
+                // Create a fake jelly reference for the effect
+                this.playRemoteRazorLeaf(mesh, position, level);
+                break;
+            case 'lightning':
+                this.playRemoteLightning(mesh, position, level);
+                break;
+            case 'earthshatter':
+                this.castEarthShatter(position, level);
+                break;
+            case 'psybeam':
+                // Psybeam needs a target - skip for remote for now
+                break;
+            default:
+                // Generic ability effect
+                this.spawnHitParticles(position, 0x9c27b0);
+                break;
+        }
+    }
+    
+    private playRemoteRazorLeaf(mesh: THREE.Group, position: THREE.Vector3, level: number) {
+        const duration = 4.0 + level;
+        const radius = 3.5 + (level * 0.4);
+        
+        const container = new THREE.Group();
+        this.scene.add(container);
+        
+        const leafCount = 10 + (level * 5);
+        const leaves: THREE.Mesh[] = [];
+        
+        for (let i = 0; i < leafCount; i++) {
+            const scaleMult = 0.5 + (level * 0.2);
+            const leaf = new THREE.Mesh(
+                new THREE.BoxGeometry(scaleMult, 0.05, 0.2 * scaleMult),
+                this.getMaterial('leaves')
+            );
+            container.add(leaf);
+            leaves.push(leaf);
+        }
+        
+        this.effects.push({
+            mesh: container,
+            startTime: this.clock.getElapsedTime(),
+            duration: duration,
+            update: (dt, elapsed) => {
+                // Follow the remote jelly mesh
+                container.position.copy(mesh.position);
+                
+                leaves.forEach((leaf, i) => {
+                    const angle = elapsed * (3 + level) + (i / leaves.length) * Math.PI * 2;
+                    const r = radius + Math.sin(elapsed * 5 + i) * 0.5;
+                    leaf.position.set(Math.cos(angle) * r, 1 + Math.sin(angle * 2) * 0.5, Math.sin(angle) * r);
+                    leaf.rotation.y = angle;
+                    leaf.rotation.z += dt * 5;
+                });
+            },
+            removeOnComplete: true
+        });
+    }
+    
+    private playRemoteLightning(mesh: THREE.Group, position: THREE.Vector3, level: number) {
+        const range = 10 + (level * 2);
+        
+        // For remote player abilities, we need to find valid targets from THEIR perspective
+        // This means: our local jellies (their enemies) OR monsters near them
+        const myId = Network.getInstance().socket.id;
+        
+        // Collect potential targets: local jellies + nearby monsters
+        const potentialTargets: { pos: THREE.Vector3, isJelly: boolean }[] = [];
+        
+        // Add our local jellies as potential targets (they are enemies to the remote player)
+        this.jellies.forEach(jelly => {
+            if (jelly.hp > 0 && jelly.mesh.position.distanceTo(position) <= range) {
+                potentialTargets.push({ pos: jelly.mesh.position.clone(), isJelly: true });
+            }
+        });
+        
+        // Also add monsters near the remote player
+        this.targets.filter(t => 
+            t.hp > 0 && !t.isDying && 
+            t.type === TargetType.Monster &&
+            t.mesh.position.distanceTo(position) <= range
+        ).forEach(monster => {
+            potentialTargets.push({ pos: monster.mesh.position.clone(), isJelly: false });
+        });
+        
+        // Strike the closest targets
+        potentialTargets
+            .sort((a, b) => a.pos.distanceTo(position) - b.pos.distanceTo(position))
+            .slice(0, 2 + level)
+            .forEach((target, i) => {
+                setTimeout(() => {
+                    this.createBolt(position, target.pos, level);
+                    this.spawnHitParticles(target.pos, 0xffeb3b);
+                }, i * 80);
+            });
+    }
+
+    // Broadcast animation events to other players (for visual sync)
+    public broadcastAttackAnimation(jellyId: number) {
+        if (!this.isMultiplayer) return;
+        const jelly = this.jellies[jellyId];
+        if (!jelly) return;
+        
+        const id = `${Network.getInstance().socket.id}_jelly_${jellyId}`;
+        Network.getInstance().sendCombatAnimation({
+            type: 'attack',
+            jellyId: id,
+            x: jelly.mesh.position.x,
+            z: jelly.mesh.position.z,
+            rotationY: jelly.mesh.rotation.y
+        });
+    }
+
+    public broadcastAbilityAnimation(jellyId: number, abilityType: string, targetPos?: THREE.Vector3) {
+        if (!this.isMultiplayer) return;
+        const jelly = this.jellies[jellyId];
+        if (!jelly) return;
+        
+        const id = `${Network.getInstance().socket.id}_jelly_${jellyId}`;
+        Network.getInstance().sendCombatAnimation({
+            type: 'ability',
+            jellyId: id,
+            abilityType: abilityType,
+            x: jelly.mesh.position.x,
+            z: jelly.mesh.position.z,
+            targetX: targetPos?.x,
+            targetZ: targetPos?.z,
+            level: jelly.abilityLevel
+        });
     }
 
     private createMonsterMesh(entity: any): THREE.Group {
@@ -864,10 +1776,28 @@ export class Game {
     }
 
     private createJellies() {
+        // Edge spawn positions - safe zones at map edges, away from all monsters
+        // 5 positions evenly distributed around the map edge
+        // SPAWN_RADIUS = 95 ensures players are outside the starter zone aggro range
+        const SPAWN_RADIUS = 95;
+        const edgeSpawnPositions = [
+            new THREE.Vector3(0, 0.5, -SPAWN_RADIUS),           // North (slot 0)
+            new THREE.Vector3(SPAWN_RADIUS * 0.95, 0.5, -SPAWN_RADIUS * 0.31),  // Northeast (slot 1)
+            new THREE.Vector3(SPAWN_RADIUS * 0.59, 0.5, SPAWN_RADIUS * 0.81),   // Southeast (slot 2)
+            new THREE.Vector3(-SPAWN_RADIUS * 0.59, 0.5, SPAWN_RADIUS * 0.81),  // Southwest (slot 3)
+            new THREE.Vector3(-SPAWN_RADIUS * 0.95, 0.5, -SPAWN_RADIUS * 0.31), // Northwest (slot 4)
+        ];
+
+        // Get base spawn position based on player's slot index (for multiplayer) or default center spawn (for single player)
+        const baseSpawnPos = this.isMultiplayer 
+            ? edgeSpawnPositions[this.localPlayerSlotIndex % edgeSpawnPositions.length]
+            : new THREE.Vector3(0, 0.5, -SPAWN_RADIUS); // Single player spawns at north edge
+
+        // Position jellies in a small cluster around the base spawn position
         const startPositions = [
-            new THREE.Vector3(-3, 0.5, 0),
-            new THREE.Vector3(0, 0.5, 3),
-            new THREE.Vector3(3, 0.5, 0),
+            new THREE.Vector3(baseSpawnPos.x - 3, 0.5, baseSpawnPos.z),
+            new THREE.Vector3(baseSpawnPos.x, 0.5, baseSpawnPos.z + 3),
+            new THREE.Vector3(baseSpawnPos.x + 3, 0.5, baseSpawnPos.z),
         ];
 
         const initialStats: JellyInitialStats[] = [];
@@ -1236,6 +2166,19 @@ export class Game {
             }
         });
 
+        // Check if this is a PvP target (remote player's jelly)
+        const isRemoteJelly = target.mesh.userData?.isRemote && target.mesh.userData?.id;
+        if (this.isMultiplayer && isRemoteJelly) {
+            // Send PvP damage to the other player
+            Network.getInstance().sendPvPDamage({
+                targetJellyId: target.mesh.userData.id,
+                damage: finalDamage,
+                attackerId: Network.getInstance().socket.id
+            });
+            // Don't process death locally for PvP - let the target player handle it
+            return;
+        }
+
         const entityId = target.mesh.userData?.entityId;
         if (this.isMultiplayer && entityId) {
             const actionType = target.type === TargetType.Monster ? 'monster_damage' : 'resource_damage';
@@ -1416,6 +2359,7 @@ export class Game {
             case '2': this.toggleJellySelection(1); break;
             case '3': this.toggleJellySelection(2); break;
             case 'a': case 'A': this.toggleSelectAll(); break;
+            case 'p': case 'P': this.togglePerfOverlay(); break;
         }
     };
 
@@ -1654,38 +2598,47 @@ export class Game {
                 if (realDist > enemy.attackRange) {
                     const direction = closestJelly.mesh.position.clone().sub(enemy.mesh.position).normalize();
                     enemy.mesh.position.add(direction.multiplyScalar(enemy.subType === MonsterTier.Boss_Golem ? 2.5 * deltaTime : 2.5 * deltaTime));
-                    enemy.mesh.lookAt(closestJelly.mesh.position);
+                    // Instant facing direction when moving (eyes on +Z, add PI)
+                    enemy.mesh.rotation.y = Math.atan2(direction.x, direction.z) + Math.PI;
                 } else if (enemy.mesh.userData.attackCooldown <= 0) {
-                    enemy.mesh.lookAt(closestJelly.mesh.position);
+                    // Face target instantly when starting attack (eyes on +Z, add PI)
+                    const dx = closestJelly.mesh.position.x - enemy.mesh.position.x;
+                    const dz = closestJelly.mesh.position.z - enemy.mesh.position.z;
+                    enemy.mesh.rotation.y = Math.atan2(dx, dz) + Math.PI;
+                    
                     enemy.mesh.userData.isAttacking = true;
                     enemy.mesh.userData.attackTime = 0;
                     enemy.mesh.userData.damageDealt = false;
                     enemy.mesh.userData.attackCooldown = attackSpeed;
+                    enemy.mesh.userData.attackTarget = closestJelly;
+                    
+                    // Play monster attack animation using shared helper
+                    if (enemy.subType) {
+                        this.playMonsterAttackEffect(enemy.mesh as THREE.Group, enemy.subType as MonsterTier, closestJelly.mesh.position);
+                    }
                 }
             }
 
             if (enemy.mesh.userData.isAttacking) {
                 enemy.mesh.userData.attackTime += deltaTime;
                 const attackProgress = enemy.mesh.userData.attackTime / attackAnimDuration;
+                const attackTarget = enemy.mesh.userData.attackTarget as Jelly | null;
 
-                if (attackProgress > 0.5 && !enemy.mesh.userData.damageDealt && closestJelly && closestJelly.hp > 0) {
+                if (attackProgress > 0.5 && !enemy.mesh.userData.damageDealt && attackTarget && attackTarget.hp > 0) {
                     enemy.mesh.userData.damageDealt = true;
                     if (enemy.subType === MonsterTier.Tier4_Archer || enemy.subType === MonsterTier.Tier4_Mage) {
-                        this.createArrow(enemy.mesh.position.clone().add(new THREE.Vector3(0, 1, 0)), closestJelly, enemy.damage);
+                        this.createArrow(enemy.mesh.position.clone().add(new THREE.Vector3(0, 1, 0)), attackTarget, enemy.damage);
                     } else {
-                        closestJelly.takeDamage(enemy.damage);
-                        const screenPos = this.worldToScreen(closestJelly.mesh.position, 1);
+                        attackTarget.takeDamage(enemy.damage);
+                        const screenPos = this.worldToScreen(attackTarget.mesh.position, 1);
                         this.callbacks.onDamageDealt(enemy.damage, screenPos, 'player', false);
-                        this.spawnHitParticles(closestJelly.mesh.position, 0xff0000);
                     }
                 }
 
-                const lurch = Math.sin(attackProgress * Math.PI) * 0.3;
-                if (enemy.mesh.children[0]) enemy.mesh.children[0].position.z = lurch;
-
+                // Animation is handled by playMonsterAttackEffect, just track completion
                 if (attackProgress >= 1) {
                     enemy.mesh.userData.isAttacking = false;
-                    if (enemy.mesh.children[0]) enemy.mesh.children[0].position.z = 0;
+                    enemy.mesh.userData.attackTarget = null;
                 }
             }
         }
@@ -2199,6 +3152,114 @@ export class Game {
         });
     }
 
+    /**
+     * Client-side attack prediction - show wind-up animation when monster enters attack range
+     * This makes combat feel instant without waiting for server round-trip
+     */
+    private updateMonsterAttackPrediction(target: Target, entityId: string, deltaTime: number) {
+        const userData = target.mesh.userData;
+        const targetId = userData.targetId;
+        
+        if (!targetId) {
+            // Monster has no target - clear any wind-up state
+            userData.isPredictingAttack = false;
+            return;
+        }
+        
+        // Check if monster is targeting one of our jellies
+        const parts = targetId.split('_jelly_');
+        if (parts.length !== 2) return;
+        
+        const targetOwnerId = parts[0];
+        const myId = Network.getInstance().socket.id;
+        if (targetOwnerId !== myId) return;
+        
+        // Find the targeted jelly
+        const jellyIndex = parseInt(parts[1]);
+        const targetJelly = this.jellies[jellyIndex];
+        if (!targetJelly || targetJelly.hp <= 0) {
+            userData.isPredictingAttack = false;
+            return;
+        }
+        
+        // Calculate distance to target
+        const dx = targetJelly.mesh.position.x - target.mesh.position.x;
+        const dz = targetJelly.mesh.position.z - target.mesh.position.z;
+        const dist = Math.sqrt(dx * dx + dz * dz);
+        
+        // Get monster's attack range (estimate based on type)
+        const attackRange = this.getMonsterAttackRange(target.subType as MonsterTier);
+        
+        if (dist <= attackRange * 1.2) { // Predict slightly early for smoother feel
+            if (!userData.isPredictingAttack) {
+                // Start wind-up prediction
+                userData.isPredictingAttack = true;
+                userData.windupStartTime = this.clock.getElapsedTime();
+                
+                // Play visual wind-up effect
+                this.playMonsterWindupEffect(target);
+            }
+            
+            // Visual wind-up animation (lunge forward slightly)
+            const windupTime = this.clock.getElapsedTime() - (userData.windupStartTime || 0);
+            const windupProgress = Math.min(windupTime / 0.5, 1); // 0.5s wind-up
+            
+            // Lurch animation
+            if (target.mesh.children[0]) {
+                const lurchAmount = Math.sin(windupProgress * Math.PI) * 0.3;
+                target.mesh.children[0].position.z = lurchAmount;
+            }
+        } else {
+            // Out of range - cancel wind-up
+            if (userData.isPredictingAttack) {
+                userData.isPredictingAttack = false;
+                // Reset visual position
+                if (target.mesh.children[0]) {
+                    target.mesh.children[0].position.z = 0;
+                }
+            }
+        }
+    }
+    
+    private getMonsterAttackRange(tier: MonsterTier): number {
+        switch (tier) {
+            case MonsterTier.Tier4_Archer: return 12;
+            case MonsterTier.Tier4_Mage: return 10;
+            case MonsterTier.Boss_Golem: return 3.5;
+            case MonsterTier.Boss_Dragon: return 5;
+            default: return 2.5;
+        }
+    }
+    
+    private playMonsterWindupEffect(target: Target) {
+        // Create brief visual warning
+        const flash = new THREE.Mesh(
+            new THREE.RingGeometry(0.3, 0.5, 8),
+            new THREE.MeshBasicMaterial({ 
+                color: 0xff4444, 
+                transparent: true, 
+                opacity: 0.6,
+                side: THREE.DoubleSide 
+            })
+        );
+        flash.rotation.x = -Math.PI / 2;
+        flash.position.copy(target.mesh.position);
+        flash.position.y = 0.1;
+        this.scene.add(flash);
+        
+        this.effects.push({
+            mesh: flash,
+            startTime: this.clock.getElapsedTime(),
+            duration: 0.3,
+            removeOnComplete: true,
+            update: (dt, elapsed) => {
+                const scale = 1 + elapsed * 2;
+                flash.scale.setScalar(scale);
+                (flash.material as THREE.MeshBasicMaterial).opacity = 0.6 * (1 - elapsed / 0.3);
+            }
+        });
+    }
+
     private updateEffects(deltaTime: number) {
         const now = this.clock.getElapsedTime();
         this.updateZoneSpawns(deltaTime);
@@ -2252,37 +3313,131 @@ export class Game {
     }
 
     private animate = () => {
+        const frameStart = performance.now();
+        
         this.animationFrameId = requestAnimationFrame(this.animate);
         const deltaTime = this.clock.getDelta();
+        const currentTime = Date.now();
         this.frameCount++;
 
-        if (this.isMultiplayer) {
-            // Interpolate Remote Jellies
-            const lerpFactor = 10 * deltaTime; // Adjust for smoothness
-
-            this.remoteJellies.forEach(mesh => {
-                if (mesh.userData.targetPos) {
-                    mesh.position.lerp(mesh.userData.targetPos, lerpFactor);
-                    // Simple bobbing for life
-                    mesh.position.y = 0.5 + Math.sin(this.clock.elapsedTime * 2) * 0.05;
-                }
-            });
-
-            // Interpolate Local Jellies too if we are snapping them
-            this.jellies.forEach(j => {
-                if (j.mesh.userData.targetPos) {
-                    j.mesh.position.lerp(j.mesh.userData.targetPos, lerpFactor);
-                }
-            });
-
-            this.worldEntityTargets.forEach(target => {
-                if (target.mesh.userData.targetPos) {
-                    target.mesh.position.lerp(target.mesh.userData.targetPos, lerpFactor);
-                }
-            });
+        // Performance: Track FPS using rolling average
+        if (this.perfDebugEnabled) {
+            this.perfFrameTimes.push(deltaTime);
+            if (this.perfFrameTimes.length > 60) this.perfFrameTimes.shift();
+            const avgDt = this.perfFrameTimes.reduce((a, b) => a + b, 0) / this.perfFrameTimes.length;
+            this.perfStats.fps = 1 / avgDt;
+            this.perfStats.entityCount = this.worldEntityTargets.size;
+            this.perfStats.effectCount = this.effects.length;
+            this.perfStats.remoteJellyCount = this.remoteJellies.size;
         }
 
+        let interpStart = 0, interpEnd = 0;
+        if (this.isMultiplayer) {
+            interpStart = performance.now();
+            // ================================================================
+            // INSTANT SNAP SYSTEM (LoL-style snappy movement)
+            // Entities snap to server position instantly - no lerp
+            // This makes movement feel identical to local controlled chars
+            // ================================================================
+            
+            // Remote jellies (other players) - INSTANT SNAP
+            this.remoteJellies.forEach((mesh, jellyId) => {
+                // Position: snap instantly to target (like local chars)
+                if (mesh.userData.targetX !== undefined && mesh.userData.targetZ !== undefined) {
+                    mesh.position.x = mesh.userData.targetX;
+                    mesh.position.z = mesh.userData.targetZ;
+                }
+                
+                // Rotation: snap instantly (no lerp - same as local chars)
+                if (mesh.userData.targetRotY !== undefined) {
+                    mesh.rotation.y = mesh.userData.targetRotY;
+                }
+                
+                // Simple bobbing for life-like movement
+                mesh.position.y = 0.5 + Math.sin(this.clock.elapsedTime * 2 + mesh.id) * 0.05;
+                
+                // Check for stale data (no updates in 3+ seconds)
+                const lastUpdate = mesh.userData.lastUpdateTime || 0;
+                const timeSinceUpdate = Date.now() - lastUpdate;
+                if (lastUpdate > 0 && timeSinceUpdate > 3000) {
+                    // Visual feedback: make mesh semi-transparent when stale
+                    mesh.traverse(child => {
+                        if (child instanceof THREE.Mesh && child.material) {
+                            const mat = child.material as THREE.MeshStandardMaterial;
+                            mat.transparent = true;
+                            mat.opacity = 0.4;
+                        }
+                    });
+                } else if (lastUpdate > 0) {
+                    // Restore opacity when receiving updates
+                    mesh.traverse(child => {
+                        if (child instanceof THREE.Mesh && child.material) {
+                            const mat = child.material as THREE.MeshStandardMaterial;
+                            if (mat.opacity < 0.9) {
+                                mat.opacity = Math.min(1, mat.opacity + deltaTime * 2);
+                                if (mat.opacity >= 0.9) mat.transparent = false;
+                            }
+                        }
+                    });
+                }
+            });
+
+            // World entities (monsters) - INSTANT SNAP (same as local chars)
+            this.worldEntityTargets.forEach((target, entityId) => {
+                if (target.mesh.userData.entityKind !== 'monster') return;
+                if (!target.mesh.visible) return;
+                
+                // Get interpolated position from buffer
+                const interpResult = this.interpolationBuffer.getInterpolatedPosition(entityId, currentTime, deltaTime);
+                
+                if (interpResult) {
+                    // INSTANT SNAP to position (no lerp - same as local chars)
+                    target.mesh.position.x = interpResult.x;
+                    target.mesh.position.z = interpResult.z;
+                    
+                    // Face movement direction INSTANTLY (same as local chars)
+                    // Eyes are on +Z face, so add PI to atan2 result
+                    if (interpResult.velocityX !== 0 || interpResult.velocityZ !== 0) {
+                        target.mesh.rotation.y = Math.atan2(interpResult.velocityX, interpResult.velocityZ) + Math.PI;
+                    }
+                    
+                    // Visual feedback for stale/laggy entities
+                    if (interpResult.isStale) {
+                        // Fade out slightly to indicate connection issue
+                        target.mesh.traverse(child => {
+                            if (child instanceof THREE.Mesh && child.material) {
+                                const mat = child.material as THREE.MeshStandardMaterial;
+                                if (mat.opacity !== undefined) {
+                                    mat.transparent = true;
+                                    mat.opacity = 0.5;
+                                }
+                            }
+                        });
+                    } else {
+                        // Restore full opacity
+                        target.mesh.traverse(child => {
+                            if (child instanceof THREE.Mesh && child.material) {
+                                const mat = child.material as THREE.MeshStandardMaterial;
+                                if (mat.opacity !== undefined && mat.opacity < 1) {
+                                    mat.opacity = Math.min(1, mat.opacity + deltaTime * 2);
+                                    if (mat.opacity >= 1) mat.transparent = false;
+                                }
+                            }
+                        });
+                    }
+                }
+                
+                // Client-side attack prediction
+                this.updateMonsterAttackPrediction(target, entityId, deltaTime);
+            });
+            
+            interpEnd = performance.now();
+            this.perfStats.interpolationTime = interpEnd - interpStart;
+        }
+
+        const jellyStart = performance.now();
         this.jellies.forEach(jelly => jelly.update(deltaTime));
+        this.perfStats.jellyUpdateTime = performance.now() - jellyStart;
 
         // Raycasting & Hover logic is somewhat expensive, but needed for input.
         // Optimization: Skip hover check every other frame unless dragging
@@ -2298,7 +3453,9 @@ export class Game {
             this.updateZoneSpawns(deltaTime);
         }
 
+        const effectsStart = performance.now();
         this.updateEffects(deltaTime);
+        this.perfStats.effectsTime = performance.now() - effectsStart;
 
         const cameraTargetPosition = new THREE.Vector3();
         const livingJellies = this.jellies.filter(j => j.hp > 0);
@@ -2316,26 +3473,47 @@ export class Game {
         this.camera.position.lerp(targetWithOffset, 0.05);
 
         // Multiplayer Updates
+        let networkStart = 0;
         if (this.isMultiplayer) {
-            // Send Local Player Update
-            // Throttle this? 60Hz is fine for LAN/Local, maybe 20Hz for web
-            // Let's send every frame for smoothness test
-            this.jellies.forEach((jelly, index) => {
-                const id = `${Network.getInstance().socket.id}_jelly_${index}`;
-                this.jellyNetworkMap.set(id, jelly);
-                Network.getInstance().sendPlayerUpdate({
-                    id: id,
-                    x: jelly.mesh.position.x,
-                    z: jelly.mesh.position.z,
-                    state: 0 // TODO: Anim state
+            networkStart = performance.now();
+            // Throttle network updates to 20Hz for bandwidth efficiency
+            // Client-side interpolation handles smoothness between updates
+            this.networkUpdateAccumulator += deltaTime;
+            
+            if (this.networkUpdateAccumulator >= this.NETWORK_UPDATE_RATE) {
+                this.networkUpdateAccumulator = 0;
+                
+                this.jellies.forEach((jelly, index) => {
+                    const id = `${Network.getInstance().socket.id}_jelly_${index}`;
+                    this.jellyNetworkMap.set(id, jelly);
+                    Network.getInstance().sendPlayerUpdate({
+                        id: id,
+                        x: jelly.mesh.position.x,
+                        z: jelly.mesh.position.z,
+                        rotationY: jelly.mesh.rotation.y,
+                        hp: jelly.hp,
+                        maxHp: jelly.maxHp,
+                        isDead: jelly.hp <= 0,
+                        state: jelly.state
+                    });
                 });
-            });
+            }
+            
+            this.perfStats.networkTime = performance.now() - networkStart;
         }
 
         // Update minimap
         this.updateMinimap();
 
+        const renderStart = performance.now();
         this.renderer.render(this.scene, this.camera);
+        this.perfStats.renderTime = performance.now() - renderStart;
+        
+        // Update performance overlay
+        this.perfStats.frameTime = performance.now() - frameStart;
+        if (this.perfDebugEnabled && this.frameCount % 10 === 0) {
+            this.updatePerfOverlay();
+        }
     }
 
     public dispose() {
@@ -2349,5 +3527,16 @@ export class Game {
         this.renderer.dispose();
         this.worldEntityTargets.clear();
         this.jellyNetworkMap.clear();
+        
+        // Clean up interpolation buffer
+        this.interpolationBuffer.clear();
+        
+        // Clean up attack warning indicators
+        this.attackWarningIndicators.forEach(indicator => {
+            this.scene.remove(indicator);
+            indicator.geometry.dispose();
+            (indicator.material as THREE.Material).dispose();
+        });
+        this.attackWarningIndicators.clear();
     }
 }

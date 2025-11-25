@@ -52,9 +52,13 @@ export interface PlayerUpdate {
     id: string;
     x: number;
     z: number;
+    rotationY?: number;
     state: number; // Enum value
     targetX?: number;
     targetZ?: number;
+    hp?: number;
+    maxHp?: number;
+    isDead?: boolean;
 }
 
 export type WorldEntityKind = 'resource' | 'monster';
@@ -68,6 +72,13 @@ export interface WorldEntity {
     hp: number;
     maxHp: number;
     state?: 'idle' | 'moving' | 'attacking';
+    // Velocity for client-side prediction/extrapolation
+    velocityX?: number;
+    velocityZ?: number;
+    // Target info for attack prediction
+    targetId?: string;
+    targetX?: number;
+    targetZ?: number;
 }
 
 export interface WorldSnapshot {

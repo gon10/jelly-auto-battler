@@ -345,33 +345,45 @@ export class Jelly {
 
     private castAbility(): boolean {
         let castSuccess = false;
+        let abilityType = '';
+        let targetPos: THREE.Vector3 | undefined;
 
         switch (this.type) {
             case ElementalType.Fire:
                 if (this.target) {
-                    this.game.castMeteor(this.target.mesh.position, this.abilityLevel);
+                    targetPos = this.target.mesh.position.clone();
+                    this.game.castMeteor(targetPos, this.abilityLevel);
+                    abilityType = 'meteor';
                     castSuccess = true;
                 }
                 break;
             case ElementalType.Water:
                 this.game.castTsunami(this.mesh.position, this.abilityLevel);
+                abilityType = 'tsunami';
+                targetPos = this.mesh.position.clone();
                 castSuccess = true;
                 break;
             case ElementalType.Grass:
                 this.game.castRazorLeaf(this, this.abilityLevel);
+                abilityType = 'razorleaf';
                 castSuccess = true;
                 break;
             case ElementalType.Electric:
                 this.game.castLightningUltimate(this, this.abilityLevel);
+                abilityType = 'lightning';
                 castSuccess = true;
                 break;
             case ElementalType.Rock:
                 this.game.castEarthShatter(this.mesh.position, this.abilityLevel);
+                abilityType = 'earthshatter';
+                targetPos = this.mesh.position.clone();
                 castSuccess = true;
                 break;
             case ElementalType.Psychic:
                 if (this.target) {
                     this.game.castPsyBeam(this, this.target, this.abilityLevel);
+                    abilityType = 'psybeam';
+                    targetPos = this.target.mesh.position.clone();
                     castSuccess = true;
                 }
                 break;
@@ -380,6 +392,9 @@ export class Jelly {
         if (castSuccess) {
             this.mana = 0;
             this.game.callbacks.onJellyManaChange(this.id, this.mana, this.maxMana);
+
+            // Broadcast ability animation to other players
+            this.game.broadcastAbilityAnimation(this.id, abilityType, targetPos);
         }
         return castSuccess;
     }
@@ -424,9 +439,11 @@ export class Jelly {
         Jelly._tempVec.copy(targetPosition).sub(this.mesh.position).normalize().multiplyScalar(this.speed * deltaTime);
         this.mesh.position.add(Jelly._tempVec);
 
-        Jelly._lookAtPos.copy(targetPosition);
-        Jelly._lookAtPos.y = this.mesh.position.y;
-        this.mesh.lookAt(Jelly._lookAtPos);
+        // Face movement direction
+        // Calculate angle directly - eyes are on +Z face, so use atan2(dx, dz) + PI
+        const dx = targetPosition.x - this.mesh.position.x;
+        const dz = targetPosition.z - this.mesh.position.z;
+        this.mesh.rotation.y = Math.atan2(dx, dz) + Math.PI;
         return false;
     }
 
@@ -514,7 +531,10 @@ export class Jelly {
                 this.pickaxe.visible = this.state === JellyState.Farming;
                 this.sword.visible = this.state === JellyState.Fighting;
 
-                this.mesh.lookAt(this.target.mesh.position);
+                // Face the target - eyes are on +Z, so add PI to lookAt result
+                const dx = this.target.mesh.position.x - this.mesh.position.x;
+                const dz = this.target.mesh.position.z - this.mesh.position.z;
+                this.mesh.rotation.y = Math.atan2(dx, dz) + Math.PI;
 
                 if (this.isActionAnimationPlaying) {
                     this.updateActionAnimation(deltaTime);
@@ -527,6 +547,11 @@ export class Jelly {
                     this.actionAnimationTime = 0;
                     this.hasDealtDamageThisAction = false;
                     this.interactionTimer = this.attackSpeed;
+
+                    // Broadcast attack animation to other players
+                    if (this.state === JellyState.Fighting) {
+                        this.game.broadcastAttackAnimation(this.id);
+                    }
                 }
                 break;
 
@@ -539,7 +564,15 @@ export class Jelly {
                 this.body.scale.setScalar(1 + Math.sin(castProgress * Math.PI) * 0.1);
 
                 if (this.castTime >= this.castDuration) {
-                    this.mesh.rotation.y = 0;
+                    // Restore facing toward target instead of resetting to 0
+                    if (this.target && this.target.hp > 0 && !this.target.isDying) {
+                        // Face the target - eyes are on +Z, so add PI
+                        const dx = this.target.mesh.position.x - this.mesh.position.x;
+                        const dz = this.target.mesh.position.z - this.mesh.position.z;
+                        this.mesh.rotation.y = Math.atan2(dx, dz) + Math.PI;
+                    } else {
+                        this.mesh.rotation.y = Math.PI; // Default facing (eyes toward +Z means rotation PI)
+                    }
                     this.mesh.position.y = this.initialY;
                     this.body.scale.setScalar(1);
 

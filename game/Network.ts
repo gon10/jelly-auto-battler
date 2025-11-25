@@ -4,6 +4,12 @@ export class Network {
     private static instance: Network;
     public socket: Socket;
     private callbacks: Record<string, Function> = {};
+    private lastGameStartData: any = null;
+    
+    // Latency tracking
+    private pingStartTime = 0;
+    public latency = 0;
+    private pingInterval: ReturnType<typeof setInterval> | null = null;
 
     private constructor() {
         this.socket = io('http://localhost:3002'); // Changed to match new backend port
@@ -20,6 +26,15 @@ export class Network {
     private setupListeners() {
         this.socket.on('connect', () => {
             console.log('Connected to server', this.socket.id);
+            this.startPingInterval();
+        });
+        
+        this.socket.on('disconnect', () => {
+            this.stopPingInterval();
+        });
+        
+        this.socket.on('pong_response', () => {
+            this.latency = Date.now() - this.pingStartTime;
         });
 
         this.socket.on('room_state', (state: any) => {
@@ -27,6 +42,8 @@ export class Network {
         });
 
         this.socket.on('game_start', (data: any) => {
+            console.log("Network received game_start", data);
+            this.lastGameStartData = data;
             if (this.callbacks.onGameStart) this.callbacks.onGameStart(data);
         });
 
@@ -70,10 +87,40 @@ export class Network {
         this.socket.on('monster_attack', (data: any) => {
             if (this.callbacks.onMonsterAttack) this.callbacks.onMonsterAttack(data);
         });
+
+        this.socket.on('jelly_damaged', (data: any) => {
+            if (this.callbacks.onJellyDamaged) this.callbacks.onJellyDamaged(data);
+        });
+
+        this.socket.on('jelly_death', (data: any) => {
+            if (this.callbacks.onJellyDeath) this.callbacks.onJellyDeath(data);
+        });
+
+        this.socket.on('jelly_respawn', (data: any) => {
+            if (this.callbacks.onJellyRespawn) this.callbacks.onJellyRespawn(data);
+        });
+
+        this.socket.on('combat_animation', (data: any) => {
+            if (this.callbacks.onCombatAnimation) this.callbacks.onCombatAnimation(data);
+        });
+
+        this.socket.on('pvp_damage', (data: any) => {
+            if (this.callbacks.onPvPDamage) this.callbacks.onPvPDamage(data);
+        });
+
+        this.socket.on('monster_targeting', (data: any) => {
+            if (this.callbacks.onMonsterTargeting) this.callbacks.onMonsterTargeting(data);
+        });
     }
 
     public setCallbacks(callbacks: Record<string, Function>) {
         this.callbacks = { ...this.callbacks, ...callbacks };
+
+        // Replay buffered events if listener is now set
+        if (this.callbacks.onGameStart && this.lastGameStartData) {
+            console.log("Replaying buffered game_start event");
+            this.callbacks.onGameStart(this.lastGameStartData);
+        }
     }
 
     public createRoom(playerName: string) {
@@ -114,5 +161,32 @@ export class Network {
 
     sendPlayerAction(data: any) {
         this.socket.emit('player_action', data);
+    }
+
+    sendPvPDamage(data: any) {
+        this.socket.emit('pvp_damage', data);
+    }
+
+    sendCombatAnimation(data: any) {
+        this.socket.emit('combat_animation', data);
+    }
+    
+    private startPingInterval() {
+        this.stopPingInterval();
+        this.pingInterval = setInterval(() => {
+            this.pingStartTime = Date.now();
+            this.socket.emit('ping_request');
+        }, 1000); // Ping every second
+    }
+    
+    private stopPingInterval() {
+        if (this.pingInterval) {
+            clearInterval(this.pingInterval);
+            this.pingInterval = null;
+        }
+    }
+    
+    public getLatency(): number {
+        return this.latency;
     }
 }

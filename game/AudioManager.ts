@@ -1,4 +1,4 @@
-type SoundName = 'pickaxe_hit' | 'sword_swing' | 'resource_depleted' | 'level_up' | 'player_hurt' | 'footstep' | 'chop' | 'crystal_hit' | 'flesh_hit' | 'magic_cast' | 'clink' | 'fireball';
+type SoundName = 'pickaxe_hit' | 'sword_swing' | 'resource_depleted' | 'level_up' | 'player_hurt' | 'footstep' | 'chop' | 'crystal_hit' | 'flesh_hit' | 'magic_cast' | 'clink' | 'fireball' | 'wolf_growl' | 'bear_roar' | 'golem_slam' | 'dragon_roar';
 
 export class AudioManager {
   private sounds: Record<SoundName, HTMLAudioElement>;
@@ -26,7 +26,13 @@ export class AudioManager {
       crystal_hit: new Audio(clinkSrc),
       flesh_hit: new Audio(gruntSrc),
       magic_cast: new Audio(clinkSrc), // reuse high pitched clink
-      fireball: new Audio(swooshSrc)
+      fireball: new Audio(swooshSrc),
+      
+      // Monster attack sounds - tuned versions of base sounds
+      wolf_growl: new Audio(gruntSrc),    // Deep aggressive growl
+      bear_roar: new Audio(gruntSrc),     // Heavy powerful roar
+      golem_slam: new Audio(popSrc),      // Deep ground impact
+      dragon_roar: new Audio(gruntSrc)    // Epic fiery roar
     };
   }
 
@@ -56,6 +62,18 @@ export class AudioManager {
       } else if (name === 'fireball') {
           clone.volume = 0.4;
           clone.playbackRate = 0.5; // whoosh
+      } else if (name === 'wolf_growl') {
+          clone.volume = 0.5;
+          clone.playbackRate = 0.6; // Deep aggressive growl
+      } else if (name === 'bear_roar') {
+          clone.volume = 0.7;
+          clone.playbackRate = 0.4; // Heavy powerful roar
+      } else if (name === 'golem_slam') {
+          clone.volume = 0.8;
+          clone.playbackRate = 0.3; // Deep ground impact
+      } else if (name === 'dragon_roar') {
+          clone.volume = 0.9;
+          clone.playbackRate = 0.35; // Epic fiery roar
       } else {
           clone.volume = volume;
           clone.playbackRate = pitch;

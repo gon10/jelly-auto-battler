@@ -499,6 +499,8 @@ const App: React.FC = () => {
                 ${dn.type === 'player' ? 'damage-number-player' : ''}
                 ${dn.type === 'enemy' ? 'damage-number-enemy' : ''}
                 ${dn.type === 'heal' ? 'damage-number-heal' : ''}
+                ${dn.type === 'super' ? 'damage-number-super' : ''}
+                ${dn.type === 'weak' ? 'damage-number-weak' : ''}
                 ${dn.type === 'crit' ? 'text-yellow-400 text-4xl animate-bounce z-50' : ''}
             `}
                     style={{ left: `${dn.x}px`, top: `${dn.y}px` }}>

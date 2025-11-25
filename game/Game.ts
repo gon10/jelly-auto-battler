@@ -71,6 +71,13 @@ const CORRECTION_FAST_THRESHOLD = 2.0; // 0.5-2 units: 150ms blend
 const CORRECTION_SLOW_THRESHOLD = 5.0; // 2-5 units: 300ms blend
 // > 5 units: teleport with fade effect
 
+// Mobile detection utility for performance optimizations
+function isMobile(): boolean {
+    return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
+           ('ontouchstart' in window) ||
+           (navigator.maxTouchPoints > 0);
+}
+
 class InterpolationBuffer {
     private states: Map<string, EntityInterpolationState> = new Map();
     
@@ -314,6 +321,20 @@ export class Game {
 
     private particleGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
 
+    // Particle pool for performance optimization (reduces GC and draw call overhead)
+    private particlePool: THREE.Mesh[] = [];
+    private particlePoolSize = 100; // Pre-allocate pool
+    private activeParticles: Set<THREE.Mesh> = new Set();
+
+    // LOD (Level of Detail) and Distance Culling configuration
+    // These are the key rendering optimizations for mobile performance
+    private readonly LOD_DISTANCE_HIGH = 30;    // Full detail within 30 units
+    private readonly LOD_DISTANCE_MED = 60;     // Medium detail 30-60 units  
+    private readonly LOD_DISTANCE_LOW = 100;    // Low detail 60-100 units
+    private readonly CULLING_DISTANCE = 120;    // Hide completely beyond 120 units
+    private lodUpdateCounter = 0;
+    private readonly LOD_UPDATE_INTERVAL = 10;  // Update LOD every 10 frames
+
     // Performance debugging
     private perfDebugEnabled = true;
     private perfStats = {
@@ -339,8 +360,15 @@ export class Game {
 
         this.camera = new THREE.PerspectiveCamera(30, window.innerWidth / window.innerHeight, 0.1, 1000);
 
-        this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true });
-        this.renderer.shadowMap.enabled = true;
+        // Disable antialias on mobile for significant FPS improvement
+        const mobile = isMobile();
+        this.renderer = new THREE.WebGLRenderer({ 
+            canvas: this.canvas, 
+            antialias: !mobile, // Disable on mobile
+            alpha: true,
+            powerPreference: mobile ? 'low-power' : 'high-performance'
+        });
+        this.renderer.shadowMap.enabled = !mobile; // Will be overridden in init() but set here too
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         this.clock = new THREE.Clock();
         this.audioManager = new AudioManager();
@@ -355,24 +383,49 @@ export class Game {
 
     private initAssets() {
         // Initialize shared materials and geometries once
-        this.materialCache['wood'] = new THREE.MeshStandardMaterial({ color: 0x5D4037, flatShading: true });
-        this.materialCache['leaves'] = new THREE.MeshStandardMaterial({ color: 0x2E7D32, flatShading: true });
-        this.materialCache['stone'] = new THREE.MeshStandardMaterial({ color: 0x757575, flatShading: true });
-        this.materialCache['gold'] = new THREE.MeshStandardMaterial({ color: 0xFFD700, flatShading: true, metalness: 0.5, roughness: 0.2 });
-        this.materialCache['crystal'] = new THREE.MeshStandardMaterial({ color: 0xB388FF, flatShading: true, transparent: true, opacity: 0.9, emissive: 0x4a148c, emissiveIntensity: 0.2 });
-
-        this.materialCache['spider'] = new THREE.MeshStandardMaterial({ color: 0x212121, flatShading: true });
-        this.materialCache['wolf'] = new THREE.MeshStandardMaterial({ color: 0x8D6E63, flatShading: true });
-        this.materialCache['bear'] = new THREE.MeshStandardMaterial({ color: 0x3E2723, flatShading: true });
-        this.materialCache['archer'] = new THREE.MeshStandardMaterial({ color: 0x37474F, flatShading: true });
-        this.materialCache['golem'] = new THREE.MeshStandardMaterial({ color: 0x546E7A, flatShading: true, roughness: 0.9 });
+        // On mobile, use MeshBasicMaterial (no lighting calculations) for better performance
+        // On desktop, use MeshStandardMaterial for better visuals
+        const mobile = isMobile();
+        
+        if (mobile) {
+            // MeshBasicMaterial - no lighting, much faster on mobile GPUs
+            this.materialCache['wood'] = new THREE.MeshBasicMaterial({ color: 0x5D4037 });
+            this.materialCache['leaves'] = new THREE.MeshBasicMaterial({ color: 0x2E7D32 });
+            this.materialCache['stone'] = new THREE.MeshBasicMaterial({ color: 0x757575 });
+            this.materialCache['gold'] = new THREE.MeshBasicMaterial({ color: 0xFFD700 });
+            this.materialCache['crystal'] = new THREE.MeshBasicMaterial({ color: 0xB388FF, transparent: true, opacity: 0.9 });
+            this.materialCache['spider'] = new THREE.MeshBasicMaterial({ color: 0x212121 });
+            this.materialCache['wolf'] = new THREE.MeshBasicMaterial({ color: 0x8D6E63 });
+            this.materialCache['bear'] = new THREE.MeshBasicMaterial({ color: 0x3E2723 });
+            this.materialCache['archer'] = new THREE.MeshBasicMaterial({ color: 0x37474F });
+            this.materialCache['golem'] = new THREE.MeshBasicMaterial({ color: 0x546E7A });
+            this.materialCache['goblin'] = new THREE.MeshBasicMaterial({ color: 0x558B2F });
+            this.materialCache['skeleton'] = new THREE.MeshBasicMaterial({ color: 0xE0E0E0 });
+            this.materialCache['orc'] = new THREE.MeshBasicMaterial({ color: 0x2E7D32 });
+            this.materialCache['mage'] = new THREE.MeshBasicMaterial({ color: 0x4A148C });
+            this.materialCache['dragon'] = new THREE.MeshBasicMaterial({ color: 0xB71C1C });
+        } else {
+            // MeshStandardMaterial - full PBR lighting for desktop
+            this.materialCache['wood'] = new THREE.MeshStandardMaterial({ color: 0x5D4037, flatShading: true });
+            this.materialCache['leaves'] = new THREE.MeshStandardMaterial({ color: 0x2E7D32, flatShading: true });
+            this.materialCache['stone'] = new THREE.MeshStandardMaterial({ color: 0x757575, flatShading: true });
+            this.materialCache['gold'] = new THREE.MeshStandardMaterial({ color: 0xFFD700, flatShading: true, metalness: 0.5, roughness: 0.2 });
+            this.materialCache['crystal'] = new THREE.MeshStandardMaterial({ color: 0xB388FF, flatShading: true, transparent: true, opacity: 0.9, emissive: 0x4a148c, emissiveIntensity: 0.2 });
+            this.materialCache['spider'] = new THREE.MeshStandardMaterial({ color: 0x212121, flatShading: true });
+            this.materialCache['wolf'] = new THREE.MeshStandardMaterial({ color: 0x8D6E63, flatShading: true });
+            this.materialCache['bear'] = new THREE.MeshStandardMaterial({ color: 0x3E2723, flatShading: true });
+            this.materialCache['archer'] = new THREE.MeshStandardMaterial({ color: 0x37474F, flatShading: true });
+            this.materialCache['golem'] = new THREE.MeshStandardMaterial({ color: 0x546E7A, flatShading: true, roughness: 0.9 });
+            this.materialCache['goblin'] = new THREE.MeshStandardMaterial({ color: 0x558B2F, flatShading: true });
+            this.materialCache['skeleton'] = new THREE.MeshStandardMaterial({ color: 0xE0E0E0, flatShading: true });
+            this.materialCache['orc'] = new THREE.MeshStandardMaterial({ color: 0x2E7D32, flatShading: true });
+            this.materialCache['mage'] = new THREE.MeshStandardMaterial({ color: 0x4A148C, flatShading: true });
+            this.materialCache['dragon'] = new THREE.MeshStandardMaterial({ color: 0xB71C1C, flatShading: true });
+        }
+        
+        // These are always basic materials (no lighting needed)
         this.materialCache['eyes_red'] = new THREE.MeshBasicMaterial({ color: 0xD50000 });
         this.materialCache['eyes_boss'] = new THREE.MeshBasicMaterial({ color: 0xFFD700 });
-        this.materialCache['goblin'] = new THREE.MeshStandardMaterial({ color: 0x558B2F, flatShading: true });
-        this.materialCache['skeleton'] = new THREE.MeshStandardMaterial({ color: 0xE0E0E0, flatShading: true });
-        this.materialCache['orc'] = new THREE.MeshStandardMaterial({ color: 0x2E7D32, flatShading: true });
-        this.materialCache['mage'] = new THREE.MeshStandardMaterial({ color: 0x4A148C, flatShading: true });
-        this.materialCache['dragon'] = new THREE.MeshStandardMaterial({ color: 0xB71C1C, flatShading: true });
         this.materialCache['hitbox'] = new THREE.MeshBasicMaterial({ visible: false });
 
         // Common Geometries
@@ -385,6 +438,9 @@ export class Game {
 
     private initZones() {
         const sectors = 5;
+        // Same monster counts on mobile and desktop for fair multiplayer
+        // Performance is handled via rendering optimizations (LOD, culling), not entity reduction
+        
         this.zones.push({ tier: MonsterTier.Tier1_Spider, centerX: 0, centerZ: 0, radius: 25, count: 8, spawnInterval: 5, lastSpawn: 0, packSize: 2 });
         this.zones.push({ tier: MonsterTier.Tier1_Goblin, centerX: 0, centerZ: 0, radius: 30, count: 8, spawnInterval: 6, lastSpawn: 0, packSize: 3 });
 
@@ -410,7 +466,10 @@ export class Game {
 
     public init() {
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        
+        // Mobile optimizations: reduce pixel ratio and disable expensive features
+        const mobile = isMobile();
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
 
         this.scene.background = new THREE.Color(0x121212);
         this.scene.fog = new THREE.Fog(0x121212, 60, 160);
@@ -418,14 +477,23 @@ export class Game {
         this.camera.position.set(-35, 45, 35);
         this.camera.lookAt(0, 0, 0);
 
-        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        const ambientLight = new THREE.AmbientLight(0xffffff, mobile ? 0.8 : 0.6); // Brighter ambient on mobile to compensate for no shadows
         this.scene.add(ambientLight);
 
-        const directionalLight = new THREE.DirectionalLight(0xffffff, 2.0);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, mobile ? 1.5 : 2.0);
         directionalLight.position.set(10, 30, 10);
-        directionalLight.castShadow = true;
-        directionalLight.shadow.mapSize.width = 2048;
-        directionalLight.shadow.mapSize.height = 2048;
+        
+        // Disable shadows entirely on mobile for major FPS improvement
+        if (mobile) {
+            this.renderer.shadowMap.enabled = false;
+            directionalLight.castShadow = false;
+        } else {
+            this.renderer.shadowMap.enabled = true;
+            this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            directionalLight.castShadow = true;
+            directionalLight.shadow.mapSize.width = 1024; // Reduced from 2048
+            directionalLight.shadow.mapSize.height = 1024;
+        }
         this.scene.add(directionalLight);
 
         const groundGeometry = new THREE.PlaneGeometry(400, 400);
@@ -483,13 +551,47 @@ export class Game {
         this.canvas.addEventListener('pointerup', this.onPointerUp);
         this.canvas.addEventListener('pointercancel', this.onPointerUp);
         this.canvas.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); return false; });
+        
+        // Prevent browser gestures (scroll, zoom, etc.) from interfering with touch input
+        this.canvas.style.touchAction = 'none';
 
         window.addEventListener('resize', this.onWindowResize);
         window.addEventListener('keydown', this.onKeyDown);
 
+        this.initParticlePool();
         this.initMinimap();
         this.initPerfOverlay();
         this.animate();
+    }
+
+    private initParticlePool() {
+        // Pre-allocate particle meshes for object pooling (reduces GC pressure)
+        const poolMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        for (let i = 0; i < this.particlePoolSize; i++) {
+            const mesh = new THREE.Mesh(this.particleGeo, poolMaterial.clone());
+            mesh.userData.keepGeometry = true;
+            mesh.visible = false;
+            this.scene.add(mesh);
+            this.particlePool.push(mesh);
+        }
+    }
+
+    private getPooledParticle(): THREE.Mesh | null {
+        // Find an inactive particle from the pool
+        for (const particle of this.particlePool) {
+            if (!this.activeParticles.has(particle)) {
+                this.activeParticles.add(particle);
+                particle.visible = true;
+                return particle;
+            }
+        }
+        return null; // Pool exhausted
+    }
+
+    private releasePooledParticle(particle: THREE.Mesh) {
+        particle.visible = false;
+        particle.scale.setScalar(1);
+        this.activeParticles.delete(particle);
     }
 
     private startGame() {
@@ -527,6 +629,10 @@ export class Game {
         const latency = this.isMultiplayer ? Network.getInstance().getLatency() : 0;
         const latencyColor = latency < 50 ? '#0f0' : latency < 100 ? '#ff0' : '#f00';
         
+        // Count visible vs culled entities
+        const visibleCount = this.targets.filter(t => t.mesh?.visible).length;
+        const culledCount = this.targets.length - visibleCount;
+        
         this.perfOverlay.innerHTML = `
             <div style="color: ${fpsColor}; font-size: 14px; font-weight: bold;">FPS: ${fps}</div>
             <div>Frame: ${this.perfStats.frameTime.toFixed(1)}ms</div>
@@ -538,10 +644,10 @@ export class Game {
             <div>Interp: ${this.perfStats.interpolationTime.toFixed(1)}ms</div>
             <div>Network: ${this.perfStats.networkTime.toFixed(1)}ms</div>
             <hr style="border-color: #333; margin: 4px 0;">
-            <div>Entities: ${this.perfStats.entityCount}</div>
+            <div>Visible: ${visibleCount} | Culled: ${culledCount}</div>
             <div>Effects: ${this.perfStats.effectCount}</div>
-            <div>Remote Jellies: ${this.perfStats.remoteJellyCount}</div>
-            <div>Hitboxes: ${this.hitboxMeshes.length}</div>
+            <div>Particles: ${this.activeParticles.size}/${this.particlePoolSize}</div>
+            <div style="color: #0ff; font-size: 9px;">Mobile: ${isMobile() ? 'YES' : 'NO'}</div>
             <hr style="border-color: #333; margin: 4px 0;">
             <div style="font-size: 9px; color: #888;">Press P to toggle</div>
         `;
@@ -1974,30 +2080,51 @@ export class Game {
     }
 
     public spawnHitParticles(position: THREE.Vector3, color: number) {
-        const particleCount = 4;
-        const mat = new THREE.MeshBasicMaterial({ color: color });
+        // Reduce particle count on mobile for better performance
+        const particleCount = isMobile() ? 2 : 4;
 
         for (let i = 0; i < particleCount; i++) {
-            const mesh = new THREE.Mesh(this.particleGeo, mat);
-            mesh.userData.keepGeometry = true;
-            mesh.position.copy(position);
-            mesh.position.add(new THREE.Vector3((Math.random() - 0.5), (Math.random() - 0.5), (Math.random() - 0.5)));
-            this.scene.add(mesh);
+            // Use pooled particle instead of creating new mesh
+            const mesh = this.getPooledParticle();
+            if (!mesh) continue; // Pool exhausted, skip this particle
 
-            const velocity = new THREE.Vector3((Math.random() - 0.5) * 5, Math.random() * 5, (Math.random() - 0.5) * 5);
+            // Update material color
+            (mesh.material as THREE.MeshBasicMaterial).color.setHex(color);
+            
+            mesh.position.copy(position);
+            mesh.position.x += (Math.random() - 0.5);
+            mesh.position.y += (Math.random() - 0.5);
+            mesh.position.z += (Math.random() - 0.5);
+            mesh.scale.setScalar(1);
+            mesh.rotation.set(0, 0, 0);
+
+            // Store velocity in userData to avoid creating new Vector3 each frame
+            mesh.userData.velocityX = (Math.random() - 0.5) * 5;
+            mesh.userData.velocityY = Math.random() * 5;
+            mesh.userData.velocityZ = (Math.random() - 0.5) * 5;
 
             this.effects.push({
                 mesh,
                 startTime: this.clock.getElapsedTime(),
                 duration: 0.6,
                 update: (dt, elapsed) => {
-                    velocity.y -= 9.8 * dt;
-                    mesh.position.add(velocity.clone().multiplyScalar(dt));
+                    // Update velocity with gravity
+                    mesh.userData.velocityY -= 9.8 * dt;
+                    
+                    // Apply velocity directly (no Vector3 allocation)
+                    mesh.position.x += mesh.userData.velocityX * dt;
+                    mesh.position.y += mesh.userData.velocityY * dt;
+                    mesh.position.z += mesh.userData.velocityZ * dt;
+                    
                     mesh.rotation.x += dt * 5;
                     mesh.scale.setScalar(1 - (elapsed / 0.6));
                 },
                 removeOnComplete: true
             });
+
+            // Return particle to pool when effect ends
+            const duration = 0.6;
+            setTimeout(() => this.releasePooledParticle(mesh), duration * 1000 + 50);
         }
     }
 
@@ -2311,11 +2438,13 @@ export class Game {
     }
 
     private onPointerMove = (event: PointerEvent) => {
-        this.pointer.x = (event.clientX / window.innerWidth) * 2 - 1;
-        this.pointer.y = - (event.clientY / window.innerHeight) * 2 + 1;
+        // Use canvas bounds for accurate coordinate calculation (fixes mobile offset)
+        const rect = this.canvas.getBoundingClientRect();
+        this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+        this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
         if (this.longPressTimer && (event.pointerType === 'touch' || event.pointerType === 'pen')) {
-            const moveThreshold = 15;
+            const moveThreshold = 25; // Increased from 15 for better fat-finger tolerance
             if (Math.abs(event.clientX - this.touchStartX) > moveThreshold || Math.abs(event.clientY - this.touchStartY) > moveThreshold) {
                 this.cancelLongPress();
                 this.isTouchDragging = true;
@@ -3260,6 +3389,115 @@ export class Game {
         });
     }
 
+    /**
+     * LOD (Level of Detail) and Distance Culling System
+     * This is a key rendering optimization used in professional games:
+     * 
+     * 1. DISTANCE CULLING: Objects beyond a certain distance are hidden entirely
+     *    - Saves GPU from rendering things player can't meaningfully see
+     *    - The fog already obscures distant objects, so hiding them is fine
+     * 
+     * 2. LOD (Level of Detail): Objects at different distances use different detail levels
+     *    - Close objects: Full detail (all mesh children visible)
+     *    - Medium distance: Reduced detail (hide small parts like eyes)
+     *    - Far distance: Minimal detail (show only main body)
+     * 
+     * 3. FRUSTUM CULLING: Three.js handles this automatically - objects outside
+     *    the camera view aren't rendered
+     */
+    private updateLODAndCulling() {
+        // Get camera position for distance calculations
+        const cameraPos = this.camera.position;
+        
+        // Calculate focal point (where player is looking - center of their jellies)
+        const focalPoint = new THREE.Vector3();
+        const livingJellies = this.jellies.filter(j => j.hp > 0);
+        if (livingJellies.length > 0) {
+            livingJellies.forEach(j => focalPoint.add(j.mesh.position));
+            focalPoint.divideScalar(livingJellies.length);
+        }
+        
+        // Process all targets (monsters and resources)
+        for (const target of this.targets) {
+            if (!target.mesh) continue;
+            
+            // Calculate distance from focal point (player's jellies), not camera
+            // This ensures nearby gameplay-relevant objects stay detailed
+            const distanceToPlayer = target.mesh.position.distanceTo(focalPoint);
+            
+            // Distance culling - hide objects too far away
+            if (distanceToPlayer > this.CULLING_DISTANCE) {
+                target.mesh.visible = false;
+                continue;
+            }
+            
+            // Make sure object is visible if within range
+            target.mesh.visible = true;
+            
+            // Apply LOD based on distance
+            this.applyLOD(target.mesh, distanceToPlayer);
+        }
+        
+        // Also apply LOD to remote jellies in multiplayer
+        this.remoteJellies.forEach((mesh, id) => {
+            const distance = mesh.position.distanceTo(focalPoint);
+            if (distance > this.CULLING_DISTANCE) {
+                mesh.visible = false;
+            } else {
+                mesh.visible = true;
+                this.applyLOD(mesh, distance);
+            }
+        });
+    }
+    
+    /**
+     * Apply Level of Detail to a mesh group based on distance
+     * - HIGH: All children visible (close up, full detail)
+     * - MED: Hide small decorative children (eyes, small parts)
+     * - LOW: Only show the main body mesh
+     */
+    private applyLOD(mesh: THREE.Object3D, distance: number) {
+        // Get the visual mesh (first child of the container group)
+        const visualGroup = mesh.children[0];
+        if (!visualGroup) return;
+        
+        if (distance <= this.LOD_DISTANCE_HIGH) {
+            // HIGH LOD - show everything
+            visualGroup.traverse(child => {
+                if (child instanceof THREE.Mesh && !child.userData.isHitbox) {
+                    child.visible = true;
+                }
+            });
+        } else if (distance <= this.LOD_DISTANCE_MED) {
+            // MEDIUM LOD - hide small details (eyes, decorations)
+            let isFirst = true;
+            visualGroup.traverse(child => {
+                if (child instanceof THREE.Mesh && !child.userData.isHitbox) {
+                    // Keep the first (main body) mesh, hide smaller ones
+                    if (isFirst) {
+                        child.visible = true;
+                        isFirst = false;
+                    } else {
+                        // Hide meshes that are small (likely eyes, details)
+                        const box = new THREE.Box3().setFromObject(child);
+                        const size = box.getSize(new THREE.Vector3());
+                        const volume = size.x * size.y * size.z;
+                        child.visible = volume > 0.1; // Hide small decorative parts
+                    }
+                }
+            });
+        } else {
+            // LOW LOD - only show main body
+            let isFirst = true;
+            visualGroup.traverse(child => {
+                if (child instanceof THREE.Mesh && !child.userData.isHitbox) {
+                    child.visible = isFirst;
+                    isFirst = false;
+                }
+            });
+        }
+    }
+
     private updateEffects(deltaTime: number) {
         const now = this.clock.getElapsedTime();
         this.updateZoneSpawns(deltaTime);
@@ -3438,6 +3676,14 @@ export class Game {
         const jellyStart = performance.now();
         this.jellies.forEach(jelly => jelly.update(deltaTime));
         this.perfStats.jellyUpdateTime = performance.now() - jellyStart;
+
+        // LOD and Distance Culling - major performance optimization
+        // Only update every N frames to reduce overhead
+        this.lodUpdateCounter++;
+        if (this.lodUpdateCounter >= this.LOD_UPDATE_INTERVAL) {
+            this.lodUpdateCounter = 0;
+            this.updateLODAndCulling();
+        }
 
         // Raycasting & Hover logic is somewhat expensive, but needed for input.
         // Optimization: Skip hover check every other frame unless dragging

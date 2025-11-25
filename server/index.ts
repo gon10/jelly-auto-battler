@@ -45,7 +45,7 @@ io.on('connection', (socket: Socket) => {
     });
 });
 
-const PORT = 3002; // Changed from 3001 to avoid conflict when Vite uses 3001
+const PORT = 3001;
 httpServer.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });

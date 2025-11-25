@@ -323,17 +323,24 @@ export class Game {
 
     // Particle pool for performance optimization (reduces GC and draw call overhead)
     private particlePool: THREE.Mesh[] = [];
-    private particlePoolSize = 100; // Pre-allocate pool
+    private particlePoolSize = isMobile() ? 50 : 100; // Smaller pool on mobile
     private activeParticles: Set<THREE.Mesh> = new Set();
 
     // LOD (Level of Detail) and Distance Culling configuration
     // These are the key rendering optimizations for mobile performance
-    private readonly LOD_DISTANCE_HIGH = 30;    // Full detail within 30 units
-    private readonly LOD_DISTANCE_MED = 60;     // Medium detail 30-60 units  
-    private readonly LOD_DISTANCE_LOW = 100;    // Low detail 60-100 units
-    private readonly CULLING_DISTANCE = 120;    // Hide completely beyond 120 units
+    // More aggressive distances on mobile for better FPS
+    private readonly LOD_DISTANCE_HIGH = isMobile() ? 20 : 30;    // Full detail close range
+    private readonly LOD_DISTANCE_MED = isMobile() ? 40 : 60;     // Medium detail
+    private readonly LOD_DISTANCE_LOW = isMobile() ? 60 : 100;    // Low detail
+    private readonly CULLING_DISTANCE = isMobile() ? 80 : 120;    // Hide completely beyond
     private lodUpdateCounter = 0;
-    private readonly LOD_UPDATE_INTERVAL = 10;  // Update LOD every 10 frames
+    private readonly LOD_UPDATE_INTERVAL = isMobile() ? 5 : 10;   // More frequent LOD updates on mobile for better culling
+
+    // Dynamic Quality Scaling - reduces visual effects when FPS is low
+    private lowFpsMode = false;
+    private fpsCheckInterval = 30; // Check FPS every 30 frames
+    private readonly LOW_FPS_THRESHOLD = 25; // Enable low FPS mode below this
+    private readonly HIGH_FPS_THRESHOLD = 40; // Disable low FPS mode above this
 
     // Performance debugging
     private perfDebugEnabled = true;
@@ -469,7 +476,9 @@ export class Game {
         
         // Mobile optimizations: reduce pixel ratio and disable expensive features
         const mobile = isMobile();
-        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
+        // On mobile, cap pixel ratio at 1 for major FPS improvement (huge impact on fill rate)
+        // On desktop without GPU, this still helps
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1 : 2));
 
         this.scene.background = new THREE.Color(0x121212);
         this.scene.fog = new THREE.Fog(0x121212, 60, 160);
@@ -2080,6 +2089,9 @@ export class Game {
     }
 
     public spawnHitParticles(position: THREE.Vector3, color: number) {
+        // Skip half of particles in low FPS mode for performance
+        if (this.lowFpsMode && Math.random() < 0.5) return;
+        
         // Reduce particle count on mobile for better performance
         const particleCount = isMobile() ? 2 : 4;
 
@@ -2845,10 +2857,11 @@ export class Game {
                 meteor.position.y = meteorHeight * (1 - progress);
                 indicator.scale.setScalar(progress);
 
-                // Spectacular Detail: Trail Effect
+                // Spectacular Detail: Trail Effect (reduced on mobile for performance)
                 trailTimer += dt;
-                // Faster trail for P level (3) to make it "bigger"/denser
-                const emissionRate = level >= 3 ? 0.02 : 0.05;
+                // Faster trail for P level (3) to make it "bigger"/denser - but reduce on mobile
+                const mobile = isMobile();
+                const emissionRate = mobile ? 0.1 : (level >= 3 ? 0.02 : 0.05);
 
                 if (trailTimer > emissionRate) {
                     trailTimer = 0;
@@ -2873,8 +2886,8 @@ export class Game {
                 this.spawnHitParticles(targetPosition, color);
             }
 
-            // Spectacular Detail: Level 3 Gold/Lava Burst
-            if (level >= 3) {
+            // Spectacular Detail: Level 3 Gold/Lava Burst (DESKTOP ONLY for performance)
+            if (level >= 3 && !isMobile()) {
                 for (let i = 0; i < 12; i++) {
                     setTimeout(() => {
                         const offset = new THREE.Vector3((Math.random() - 0.5) * radius, 0, (Math.random() - 0.5) * radius);
@@ -2950,8 +2963,8 @@ export class Game {
                     }
                 }
 
-                // Spectacular Detail: Foam Particles at edge
-                if (level >= 3) {
+                // Spectacular Detail: Foam Particles at edge (DESKTOP ONLY for performance)
+                if (level >= 3 && !isMobile()) {
                     foamTimer += dt;
                     if (foamTimer > 0.05) {
                         foamTimer = 0;
@@ -3004,14 +3017,44 @@ export class Game {
         const container = new THREE.Group();
         this.scene.add(container);
 
-        // Fix: More leaves and larger base size for visibility at Lvl 1 (User liked this for Lvl 1)
+        // More leaves and larger base size for visibility
         const leafCount = 10 + (level * 5);
         const leaves: THREE.Mesh[] = [];
 
-        // Removed WindMesh for Lvl 3 to revert to "how it was before"
+        // Level 3 (P) gets a glowing aura ring (DESKTOP ONLY for performance)
+        const mobile = isMobile();
+        let auraRing: THREE.Mesh | null = null;
+        if (level >= 3 && !mobile) {
+            const auraGeo = new THREE.RingGeometry(radius - 0.5, radius + 0.5, 32);
+            const auraMat = new THREE.MeshBasicMaterial({ 
+                color: 0x7CFC00, // Lawn green glow
+                transparent: true, 
+                opacity: 0.4,
+                side: THREE.DoubleSide
+            });
+            auraRing = new THREE.Mesh(auraGeo, auraMat);
+            auraRing.rotation.x = -Math.PI / 2;
+            auraRing.position.y = 0.1;
+            container.add(auraRing);
+        }
+
+        // Level 3 (P) gets sparkle particles that orbit independently (DESKTOP ONLY)
+        const sparkles: THREE.Mesh[] = [];
+        if (level >= 3 && !mobile) {
+            const sparkleMat = new THREE.MeshBasicMaterial({ color: 0xFFFF00 }); // Bright yellow
+            const sparkleGeo = new THREE.BoxGeometry(0.08, 0.08, 0.08);
+            for (let i = 0; i < 12; i++) {
+                const sparkle = new THREE.Mesh(sparkleGeo, sparkleMat.clone());
+                sparkle.userData.orbitOffset = Math.random() * Math.PI * 2;
+                sparkle.userData.orbitSpeed = 5 + Math.random() * 3;
+                sparkle.userData.heightOffset = Math.random() * 1.5;
+                container.add(sparkle);
+                sparkles.push(sparkle);
+            }
+        }
 
         for (let i = 0; i < leafCount; i++) {
-            // Fix: Increased base size (0.5 start instead of 0.3)
+            // Increased base size (0.5 start instead of 0.3)
             const scaleMult = 0.5 + (level * 0.2);
             const leaf = new THREE.Mesh(new THREE.BoxGeometry(scaleMult, 0.05, 0.2 * scaleMult), this.getMaterial('leaves'));
             leaf.userData.keepGeometry = true;
@@ -3027,19 +3070,46 @@ export class Game {
                 if (!jelly.mesh || jelly.hp <= 0) { container.visible = false; return; }
                 container.position.copy(jelly.mesh.position);
 
+                // Animate leaves
                 leaves.forEach((leaf, i) => {
                     const angle = elapsed * (3 + level) + (i / leaves.length) * Math.PI * 2;
                     const r = radius + Math.sin(elapsed * 5 + i) * 0.5;
                     leaf.position.set(Math.cos(angle) * r, 1 + Math.sin(angle * 2) * 0.5, Math.sin(angle) * r);
                     leaf.rotation.y = angle;
                     leaf.rotation.z += dt * 5;
-
-                    // Spectacular Detail: Shiny particles at Lvl 3+
-                    // Assuming "Shiny effect" meant sparkles
-                    if (level >= 3) {
-                        if (Math.random() < 0.1) this.spawnHitParticles(leaf.getWorldPosition(new THREE.Vector3()), 0xCDDC39); // Lime/Gold shine
-                    }
                 });
+
+                // Level 3 (P) spectacular effects
+                if (level >= 3) {
+                    // Pulse the aura ring
+                    if (auraRing) {
+                        const pulse = 1 + Math.sin(elapsed * 8) * 0.15;
+                        auraRing.scale.setScalar(pulse);
+                        (auraRing.material as THREE.MeshBasicMaterial).opacity = 0.3 + Math.sin(elapsed * 6) * 0.15;
+                    }
+                    
+                    // Animate sparkles in opposite orbit direction
+                    sparkles.forEach((sparkle, i) => {
+                        const angle = -elapsed * sparkle.userData.orbitSpeed + sparkle.userData.orbitOffset;
+                        const r = radius * 0.7 + Math.sin(elapsed * 3 + i) * 0.8;
+                        sparkle.position.set(
+                            Math.cos(angle) * r, 
+                            0.5 + sparkle.userData.heightOffset + Math.sin(elapsed * 4 + i) * 0.3, 
+                            Math.sin(angle) * r
+                        );
+                        // Sparkle flash effect
+                        const flash = Math.sin(elapsed * 15 + i * 2) > 0.7;
+                        (sparkle.material as THREE.MeshBasicMaterial).color.setHex(flash ? 0xFFFFFF : 0xFFFF00);
+                        sparkle.scale.setScalar(flash ? 1.5 : 1);
+                    });
+                    
+                    // Spawn trail particles from leaves (less frequent on mobile)
+                    const trailChance = mobile ? 0.05 : 0.25;
+                    if (Math.random() < trailChance) {
+                        const randomLeaf = leaves[Math.floor(Math.random() * leaves.length)];
+                        this.spawnHitParticles(randomLeaf.getWorldPosition(new THREE.Vector3()), 0xCDDC39);
+                    }
+                }
 
                 lastTick += dt;
                 if (lastTick >= tickRate) {
@@ -3106,8 +3176,8 @@ export class Game {
         const container = new THREE.Group();
         const mat = new THREE.MeshBasicMaterial({ color: level >= 3 ? 0xFFC107 : 0xffeb3b });
 
-        // Spectacular Detail: Volumetric glow for high level
-        if (level >= 3) {
+        // Spectacular Detail: Volumetric glow for high level (DESKTOP ONLY for performance)
+        if (level >= 3 && !isMobile()) {
             const glowMat = new THREE.MeshBasicMaterial({ color: 0xFFEB3B, transparent: true, opacity: 0.3 });
             for (let i = 0; i < points.length - 1; i++) {
                 const p1 = points[i];
@@ -3153,8 +3223,8 @@ export class Game {
 
         const enemies = this.targets.filter(t => t.hp > 0 && !t.isDying && t.mesh.position.distanceTo(origin) <= radius);
 
-        // Spectacular Detail: Ground debris particles
-        if (level >= 3) {
+        // Spectacular Detail: Ground debris particles (DESKTOP ONLY for performance)
+        if (level >= 3 && !isMobile()) {
             for (let i = 0; i < 8; i++) {
                 const r = Math.random() * radius;
                 const angle = Math.random() * Math.PI * 2;
@@ -3223,9 +3293,9 @@ export class Game {
         const beam = new THREE.Mesh(beamGeo, beamMat);
         group.add(beam);
 
-        // Spectacular Detail: Spiral coil for Lvl 3+
+        // Spectacular Detail: Spiral coil for Lvl 3+ (DESKTOP ONLY for performance)
         let coil: THREE.Mesh | null = null;
-        if (level >= 3) {
+        if (level >= 3 && !isMobile()) {
             // We'll simulate a coil by scaling a separate cylinder or just a larger outer glow
             // A simple outer glow cylinder
             const coilGeo = new THREE.CylinderGeometry(0.2, 0.2, 1, 8, 1, true);
@@ -3270,7 +3340,8 @@ export class Game {
                     this.spawnHitParticles(end, 0xab47bc);
                 }
 
-                if (level >= 3 && Math.random() > 0.7) {
+                // Level 3 trail particles (DESKTOP ONLY for performance)
+                if (level >= 3 && !isMobile() && Math.random() > 0.7) {
                     const rDist = Math.random() * dist;
                     // Calculate world position along the beam
                     const particlePos = start.clone().lerp(end, rDist / dist);
@@ -3523,6 +3594,11 @@ export class Game {
                 this.effects.splice(i, 1);
                 continue;
             }
+            // In low FPS mode, skip updating some effects (every other frame)
+            // This reduces CPU work while keeping essential gameplay visible
+            if (this.lowFpsMode && this.frameCount % 2 === 0 && i % 2 === 1) {
+                continue; // Skip this effect's update this frame
+            }
             effect.update(deltaTime, elapsedTime);
         }
 
@@ -3567,6 +3643,17 @@ export class Game {
             this.perfStats.entityCount = this.worldEntityTargets.size;
             this.perfStats.effectCount = this.effects.length;
             this.perfStats.remoteJellyCount = this.remoteJellies.size;
+            
+            // Dynamic Quality Scaling: Enable/disable low FPS mode based on performance
+            if (this.frameCount % this.fpsCheckInterval === 0) {
+                if (!this.lowFpsMode && this.perfStats.fps < this.LOW_FPS_THRESHOLD) {
+                    this.lowFpsMode = true;
+                    console.log('[Performance] Low FPS detected, enabling quality reduction');
+                } else if (this.lowFpsMode && this.perfStats.fps > this.HIGH_FPS_THRESHOLD) {
+                    this.lowFpsMode = false;
+                    console.log('[Performance] FPS recovered, restoring quality');
+                }
+            }
         }
 
         let interpStart = 0, interpEnd = 0;
@@ -3686,8 +3773,9 @@ export class Game {
         }
 
         // Raycasting & Hover logic is somewhat expensive, but needed for input.
-        // Optimization: Skip hover check every other frame unless dragging
-        if (this.frameCount % 2 === 0) {
+        // Optimization: Skip hover check - more aggressively in low FPS mode
+        const hoverInterval = this.lowFpsMode ? 4 : 2;
+        if (this.frameCount % hoverInterval === 0) {
             this.updateHover();
         }
 
@@ -3748,8 +3836,10 @@ export class Game {
             this.perfStats.networkTime = performance.now() - networkStart;
         }
 
-        // Update minimap
-        this.updateMinimap();
+        // Update minimap (throttle in low FPS mode)
+        if (!this.lowFpsMode || this.frameCount % 3 === 0) {
+            this.updateMinimap();
+        }
 
         const renderStart = performance.now();
         this.renderer.render(this.scene, this.camera);
